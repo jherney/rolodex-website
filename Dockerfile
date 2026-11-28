@@ -23,8 +23,11 @@ ENV ROLODEX_VINTAGE_DIR=/app/vintage
 # Listen on all interfaces inside the container; publish the port to loopback on the host
 ENV ROLODEX_HOST=0.0.0.0
 
-# Create data directory for persistence
-RUN mkdir -p /data && chmod 755 /data
+# Create data directory for persistence, and a non-root user to run the app as
+RUN mkdir -p /data && chmod 755 /data && \
+    useradd --system --uid 10001 --create-home --shell /usr/sbin/nologin app && \
+    chown app:app /data
+USER app
 
 EXPOSE 5000
 
