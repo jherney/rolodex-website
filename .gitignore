@@ -35,3 +35,6 @@ graphify-out/
 
 # graphify merge-driver config, local only
 .gitattributes
+
+# SonarQube scanner working directory
+.scannerwork/
