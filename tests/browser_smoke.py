@@ -361,6 +361,75 @@ class Journeys:
         self.search('')
         self.total(3)
 
+    # ── Tags and reminders ────────────────────────────────────────────
+    def tag_card(self):
+        self.search('hopper')
+        self.total(1)
+        self.open_front_card()
+        self.page.locator('#tag-input').fill('Navy')
+        self.page.locator('#tag-input').press('Enter')
+        self.page.locator('#tag-input').fill('<b>pioneer</b>')  # left unadded: filing the card adds it
+        self.save_card()
+        self.reload()
+        self.total(3)
+        self.page.locator('#tag-filter').select_option('navy')
+        self.total(1)
+        self.expect(self.front()).to_contain_text('Hopper')
+        self.expect(self.front()).to_contain_text('<b>pioneer</b>')  # shown as text, not markup
+        self.page.locator('#tag-filter').select_option('')
+        self.total(3)
+
+        self.search('hopper')
+        self.open_front_card()
+        self.page.get_by_role('button', name='Remove tag Navy').click()
+        self.save_card()
+        self.expect(self.front()).to_contain_text('pioneer')
+        self.expect(self.page.locator('#tag-filter option[value="navy"]')).to_have_count(0)
+        self.search('')
+        self.total(3)
+
+    def add_reminder(self, title, due):
+        self.page.locator('#reminder-form [name="reminder_title"]').fill(title)
+        self.page.locator('#reminder-form [name="reminder_due"]').fill(due)
+        self.click_and_wait('#btn-reminder-add', 'POST', '/api/v1/contacts/', 201)
+        self.expect(self.reminder(title)).to_have_count(1)
+
+    def reminder(self, title):
+        return self.page.locator('#reminder-rows').get_by_role('listitem').filter(has_text=title)
+
+    def overdue_reminders(self):
+        overdue = self.page.locator('#btn-overdue')
+        self.expect(overdue).to_be_hidden()
+        self.search('turing')
+        self.total(1)
+        self.open_front_card()
+        self.add_reminder('Return the book', '2020-01-02')
+        self.add_reminder('Plan the party', '2099-01-02')
+        self.expect(self.reminder('Return the book')).to_contain_text('Overdue')
+        self.expect(self.reminder('Plan the party')).not_to_contain_text('Overdue')
+        self.page.locator('#btn-cancel').click()
+        self.expect(self.front()).to_contain_text('1 overdue')
+
+        self.reload()  # the desk shows it without opening the card
+        self.total(3)
+        self.expect(overdue).to_have_text('Overdue (1)')
+        overdue.click()
+        self.total(1)
+        self.expect(self.front()).to_contain_text('Turing')
+
+        self.open_front_card()
+        self.reminder('Return the book').get_by_role('button', name='Mark done').click()
+        self.expect(self.reminder('Return the book')).to_contain_text('Done')
+        delete = self.reminder('Plan the party').locator('.danger')
+        delete.click()  # first click only arms the button
+        self.expect(self.reminder('Plan the party')).to_have_count(1)
+        delete.click()
+        self.expect(self.reminder('Plan the party')).to_have_count(0)
+        self.page.locator('#btn-cancel').click()
+        self.expect(overdue).to_be_hidden()  # nothing overdue is left, so the filter is off again
+        self.total(3)
+        self.expect(self.page.locator('.card-overdue')).to_have_count(0)
+
     # ── Export ────────────────────────────────────────────────────────
     def export_cards(self):
         with self.page.expect_download() as info:
@@ -387,11 +456,13 @@ def run(page, expect):
     j.test('edit the card', j.edit_card)
     j.test('deleting needs a second confirming click', j.delete_card)
 
-    print('\n[Import, search, duplicates, export]')
+    print('\n[Import, search, duplicates, tags, reminders, export]')
     j.test('CSV import shows a preview and files nothing yet', j.preview_import)
     j.test('confirming the preview files the cards', j.confirm_import)
     j.test('search filters the cards', j.search_cards)
     j.test('find a duplicate pair and merge it', j.merge_duplicates)
+    j.test('tag a card, filter by the tag, remove it', j.tag_card)
+    j.test('overdue reminders show on the desk until done', j.overdue_reminders)
     j.test('export downloads the cards as a file', j.export_cards)
 
 

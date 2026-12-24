@@ -1183,12 +1183,24 @@ def _read_import_file():
         raise BadInput('no valid contacts found in file')
     return [clean_contact(c) for c in imported]
 
+def _already_filed(known, c):
+    """Why an imported contact is one we already have, or '' when it should be imported.
+
+    People share phones, so a phone counts only with the same name. A shared email counts unless
+    the first names clearly differ."""
+    name, known_name = (_field(x, 'name').lower().split() for x in (c, known))
+    if _shared_email(known, c) and _first_names_compatible(_field(c, 'name'), _field(known, 'name')):
+        return 'same email'
+    if _shared_phone(known, c) and (name == known_name or not name):
+        return 'same name and phone' if name else 'same phone'
+    return ''
+
 def _plan_import(known, imported):
     """Classify each parsed contact against the user's existing contacts, without writing anything.
 
-    A contact is skipped when its id exists or its email or phone matches a known contact. Names alone
-    never skip (two people can share a name), so those are 'possible' and still imported. Each kept
-    contact joins the known set, so duplicates within the file are caught too.
+    A contact is skipped when its id exists or _already_filed() matches it to a known contact. Other
+    likely matches are 'possible' and still imported. Each kept contact joins the known set, so
+    duplicates within the file are caught too.
     Returns (rows, to_add): one row per parsed contact, and the contacts to insert."""
     known = list(known)
     known_ids = {k.get('id') for k in known}
@@ -1197,16 +1209,16 @@ def _plan_import(known, imported):
     for c in imported:
         row = {'name': _field(c, 'name'), 'email': _field(c, 'email'), 'phone': _field(c, 'phone'),
                'status': 'new', 'reason': ''}
-        same = next((k for k in known if _shared_email(k, c) or _shared_phone(k, c)), None)
+        same = next((k for k in known if _already_filed(k, c)), None)
         if c['id'] in known_ids:
             row.update(status='skipped', reason='already in your contacts')
         elif same:
-            why = 'same email' if _shared_email(same, c) else 'same phone'
-            row.update(status='skipped', reason=f"{why} as {_field(same, 'name') or 'an existing contact'}")
+            row.update(status='skipped', reason=f"{_already_filed(same, c)} as {_field(same, 'name') or 'an existing contact'}")
         else:
             similar = next((k for k in known if _match_contacts(k, c)[0] >= DUPLICATE_THRESHOLD), None)
             if similar:
-                row.update(status='possible', reason=f"same name as {_field(similar, 'name') or 'an existing contact'}")
+                why = 'same phone as' if _shared_phone(similar, c) else 'similar name to'
+                row.update(status='possible', reason=f"{why} {_field(similar, 'name') or 'an existing contact'}")
             known.append(c)
             known_ids.add(c['id'])
             to_add.append(c)
@@ -1525,6 +1537,18 @@ def _db_rows(sql, params=()):
         if isinstance(r.get('created_at'), datetime):
             r['created_at'] = r['created_at'].isoformat()
     return rows
+
+@app.route('/api/v1/reminders', methods=['GET'])
+@login_required
+def api_open_reminders():
+    """Every reminder still to do, across the signed-in user's contacts."""
+    rows = _db_rows(
+        "SELECT r.id, r.contact_id, r.title, r.description, r.due_date, r.completed, r.created_at "
+        "FROM reminders r JOIN contacts c ON c.id = r.contact_id "
+        "WHERE c.user_id = %s AND r.completed IS NOT TRUE "
+        "ORDER BY r.due_date, r.created_at",
+        (current_user_id(),))
+    return jsonify({'reminders': rows})
 
 @app.route('/api/v1/contacts/<contact_id>/reminders', methods=['GET'])
 @login_required
