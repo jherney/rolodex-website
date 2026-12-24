@@ -14,7 +14,7 @@ import json
 import os
 import sys
 
-from app import get_db_conn, insert_contact
+from app import BadInput, clean_contact, get_db_conn, insert_contact
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -39,7 +39,11 @@ def import_json(cur, uid, email, path):
         print(f"migrate: {path} not found; nothing to import", file=sys.stderr)
         sys.exit(1)
     with open(path) as f:
-        data = json.load(f)
+        try:
+            data = json.load(f)
+        except ValueError as e:
+            print(f"migrate: {path} is not valid JSON ({e})", file=sys.stderr)
+            sys.exit(1)
     if not isinstance(data, list):
         print(f"migrate: {path} must hold a JSON list of contacts", file=sys.stderr)
         sys.exit(1)
@@ -50,7 +54,11 @@ def import_json(cur, uid, email, path):
         if not cid:
             skipped += 1
             continue
-        insert_contact(cur, c, uid, ignore_conflict=True)
+        try:
+            insert_contact(cur, clean_contact(c), uid, ignore_conflict=True)
+        except BadInput as e:
+            print(f"migrate: nothing imported; {e}", file=sys.stderr)
+            sys.exit(1)
         if cur.rowcount:
             inserted += 1
         else:
