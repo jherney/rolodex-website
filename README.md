@@ -1,6 +1,6 @@
 # Rolodex Contacts
 
-A desk-rolodex style contact manager: Flask + PostgreSQL backend, per-account sign-in, and a vintage card-file UI served at `/` (and `/vintage/`). Import JSON, CSV or vCard with a preview, find and merge duplicates, keep reminders and and an activity log per contact.
+A desk-rolodex style contact manager: Flask + PostgreSQL backend, per-account sign-in, and a vintage card-file UI served at `/` (and `/vintage/`). Import JSON, CSV or vCard with a preview, find and merge duplicates, tag cards and filter the desk by tag, and keep reminders and an activity log per contact. The UI covers tags and reminders (open a saved card to see its reminders; overdue ones are labelled); the activity log is API-only.
 
 ## Quick start
 
@@ -24,7 +24,8 @@ Open the URL and create an account. If port 5000 is free you get 5000; otherwise
 |---|---|
 | `./runner.sh up` | Fresh stack (database wiped every time), wait for `/ready`, smoke tests |
 | `./runner.sh smoke` | Smoke tests against the running stack; rerun `up` after editing code |
-| `./runner.sh test` | `up`, then the failure-path checks, then `down` (what CI runs) |
+| `./runner.sh browser` | Browser tests against the running stack (needs Playwright, see [Testing](#testing)) |
+| `./runner.sh test` | `up`, then the browser tests and failure-path checks, then `down` (what CI runs) |
 | `./runner.sh down` | Remove the stack, its database and its images |
 
 Exit codes: `0` pass, `1` tests failed, `2` Docker missing or not running, `3` the stack never became ready, `4` the build failed.
@@ -117,9 +118,9 @@ curl -s -b jar -H 'Content-Type: application/json' -d '{"name":"Ada Lovelace","e
 | POST | `/api/v1/auth/login` | Sign in; 5 failures lock an email and 20 lock an IP for 15 minutes |
 | POST | `/api/v1/auth/logout` | Sign out |
 | GET | `/api/v1/auth/me` | `{"email": ...}`, or `null` when signed out |
-| GET | `/api/v1/contacts` | List contacts (`?search=`, `?tag=`) |
+| GET | `/api/v1/contacts` | List contacts (`?search=`, `?tag=`, or both) |
 | POST | `/api/v1/contacts` | Create a contact (`name` required) |
-| PUT | `/api/v1/contacts/:id` | Update a contact |
+| PUT | `/api/v1/contacts/:id` | Update a contact; fields left out keep their value |
 | DELETE | `/api/v1/contacts/:id` | Delete a contact |
 | GET | `/api/v1/tags` | Tags with counts |
 | GET | `/api/v1/duplicates` | Possible duplicate pairs (`?threshold=0.7`) |
@@ -127,7 +128,7 @@ curl -s -b jar -H 'Content-Type: application/json' -d '{"name":"Ada Lovelace","e
 | POST | `/api/v1/bulk` | `action`: `delete`, `tag`, `untag` or `export` over `ids`; `export` takes `format`: `json` (default), `csv` or `vcard` (alias `vcf`), anything else is a 400 |
 | POST | `/api/v1/import/preview` | Report each row of a JSON/CSV/vCard file as new, possible duplicate or skipped; writes nothing |
 | POST | `/api/v1/import` | Import a JSON/CSV/vCard file, skipping contacts you already have |
-| GET/POST | `/api/v1/contacts/:id/reminders` | List or add reminders (`title`, `due_date`) |
+| GET/POST | `/api/v1/contacts/:id/reminders` | List or add reminders (`title`, `due_date` as an ISO 8601 date or date-time) |
 | POST | `/api/v1/reminders/:id/complete` | Mark a reminder done |
 | DELETE | `/api/v1/reminders/:id` | Delete a reminder |
 | GET/POST | `/api/v1/contacts/:id/activities` | List or log activities (`type`, `subject`) |
@@ -159,7 +160,28 @@ curl -s -b jar -H 'Content-Type: application/json' -d '{"name":"Ada Lovelace","e
 ```bash
 ./runner.sh test                                         # everything, in a throwaway stack
 BASE_URL=http://127.0.0.1:5000 python3 tests/api_integration_smoke.py   # smoke tests against any server
+BASE_URL=http://127.0.0.1:5000 python3 tests/browser_smoke.py           # web UI tests against any server
 python3 tests/check_env_docs.py                          # README lists every env var the code reads
 ```
 
-The smoke tests sign up fresh `@example.test` accounts on every run; don't point them at a database with real data you care about.
+The smoke and browser tests sign up fresh `@example.test` accounts on every run; don't point them at a database with real data you care about.
+
+### Browser tests
+
+`tests/browser_smoke.py` drives the web UI in headless Chromium: accounts, creating, editing and deleting cards, CSV import, search, merging duplicates and export. It fails on any page error, console error or Content-Security-Policy violation a step doesn't expect. It needs Playwright, which is a test-only dependency and stays out of `requirements.txt`:
+
+```bash
+python3 -m venv .venv && . .venv/bin/activate
+pip install -r tests/requirements-browser.txt
+python3 -m playwright install chromium
+./runner.sh test
+```
+
+Without Playwright the step prints `browser: SKIPPED` and the rest of the run carries on. These variables are read by the tests only:
+
+| Variable | Effect |
+|---|---|
+| `ROLODEX_REQUIRE_BROWSER=1` | Fail instead of skipping when Playwright or its Chromium is missing (CI sets this) |
+| `ROLODEX_BROWSER_PATH` | Browser to use instead of Playwright's Chromium, for example `/usr/bin/google-chrome` |
+
+Run by itself against a server you keep, each run uses one of the 10 sign-ups allowed per address per 15 minutes; `./runner.sh browser` resets that count in its throwaway database.
