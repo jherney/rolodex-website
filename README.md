@@ -1,6 +1,6 @@
 # Rolodex Contacts
 
-A desk-rolodex style contact manager: Flask + PostgreSQL backend, per-account sign-in, and a vintage card-file UI served at `/` (and `/vintage/`). Import JSON, CSV or vCard with a preview, find and merge duplicates, tag cards and filter the desk by tag, and keep reminders and an activity log per contact. The UI covers tags and reminders (open a saved card to see its reminders; overdue ones are labelled); the activity log is API-only.
+A desk-rolodex style contact manager: Flask + PostgreSQL backend, per-account sign-in, and a vintage card-file UI served at `/` (and `/vintage/`). Import JSON, CSV or vCard with a preview, find and merge duplicates, tag cards and filter the desk by tag, and keep reminders and an activity log per contact. The UI covers tags and reminders (open a saved card to see its reminders; overdue ones are labelled there and on the desk); the activity log is API-only.
 
 ## Quick start
 
@@ -127,8 +127,9 @@ curl -s -b jar -H 'Content-Type: application/json' -d '{"name":"Ada Lovelace","e
 | POST | `/api/v1/merge` | Merge `secondary_id` into `primary_id`; `keep_existing: true` keeps the primary's values |
 | POST | `/api/v1/bulk` | `action`: `delete`, `tag`, `untag` or `export` over `ids`; `export` takes `format`: `json` (default), `csv` or `vcard` (alias `vcf`), anything else is a 400 |
 | POST | `/api/v1/import/preview` | Report each row of a JSON/CSV/vCard file as new, possible duplicate or skipped; writes nothing |
-| POST | `/api/v1/import` | Import a JSON/CSV/vCard file, skipping contacts you already have |
+| POST | `/api/v1/import` | Import a JSON/CSV/vCard file, skipping contacts you already have (same email, or same name and phone); different people sharing a phone are all imported |
 | GET/POST | `/api/v1/contacts/:id/reminders` | List or add reminders (`title`, `due_date` as an ISO 8601 date or date-time) |
+| GET | `/api/v1/reminders` | Every reminder still to do, across your contacts |
 | POST | `/api/v1/reminders/:id/complete` | Mark a reminder done |
 | DELETE | `/api/v1/reminders/:id` | Delete a reminder |
 | GET/POST | `/api/v1/contacts/:id/activities` | List or log activities (`type`, `subject`) |
@@ -168,7 +169,7 @@ The smoke and browser tests sign up fresh `@example.test` accounts on every run;
 
 ### Browser tests
 
-`tests/browser_smoke.py` drives the web UI in headless Chromium: accounts, creating, editing and deleting cards, CSV import, search, merging duplicates and export. It fails on any page error, console error or Content-Security-Policy violation a step doesn't expect. It needs Playwright, which is a test-only dependency and stays out of `requirements.txt`:
+`tests/browser_smoke.py` drives the web UI in headless Chromium: accounts, creating, editing and deleting cards, CSV import, search, merging duplicates, tags, reminders and export. It fails on any page error, console error or Content-Security-Policy violation a step doesn't expect. It needs Playwright, which is a test-only dependency and stays out of `requirements.txt`:
 
 ```bash
 python3 -m venv .venv && . .venv/bin/activate

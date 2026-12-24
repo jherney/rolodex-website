@@ -339,6 +339,15 @@ def main():
         request('POST', '/api/v1/contacts', {'name': 'Eve One Two', 'email': 'SHARED@x.test'}, expect=201, opener=import_opener),
         assert_in('email match', json.dumps(request('GET', '/api/v1/duplicates', opener=import_opener)))))
 
+    def shared_phone_is_not_a_duplicate():
+        family = b'name,phone\nJo Park,(555) 777-0001\nMin Park,555-777-0001\nJo Reed,5557770001\nMom,5557770001\n'
+        assert_equal(upload_import('h.csv', family)['new'], 4)
+        again = upload_import('h.csv', family)
+        assert_equal((again['new'], again['skipped_duplicates']), (0, 4))
+    test('people sharing a phone are all imported, once', shared_phone_is_not_a_duplicate)
+    test('people sharing an email with different first names are imported', lambda: assert_equal(
+        upload_import('i.csv', b'name,email\nKim Oda,oda@x.test\nRei Oda,oda@x.test\nReiko Oda,oda@x.test\n')['new'], 2))
+
     def preview_writes_nothing():
         before = len(request('GET', '/api/v1/contacts', opener=import_opener))
         preview = preview_import('p.csv', b'name,email\nPam Quill,pam@x.test\nDan Fox,dan@x.test\n')
@@ -433,6 +442,18 @@ def main():
         assert_equal(request('GET', path, opener=other)['reminders'], [])
         request('DELETE', f"/api/v1/contacts/{body['id']}", opener=other)
     test('reminders of a contact dropped by /save_contacts never reach another account', replaced_contacts_take_their_reminders)
+
+    def open_reminders_across_contacts():
+        ids = [request('POST', '/api/v1/contacts', {'name': n}, expect=201, opener=scratch)['contact']['id'] for n in ('Rem A', 'Rem B')]
+        made = [request('POST', f'/api/v1/contacts/{i}/reminders', {'title': t, 'due_date': d}, expect=201, opener=scratch)['id']
+                for i, t, d in ((ids[0], 'late', '2020-01-01'), (ids[1], 'later', '2099-01-01'), (ids[1], 'finished', '2020-01-01'))]
+        request('POST', f'/api/v1/reminders/{made[2]}/complete', opener=scratch)
+        listed = lambda opener: [(r['contact_id'], r['title']) for r in request('GET', '/api/v1/reminders', opener=opener)['reminders']]
+        assert_equal(listed(scratch), [(ids[0], 'late'), (ids[1], 'later')])
+        assert not {i for i, _ in listed(other)} & set(ids), 'another account can see these reminders'
+        for i in ids:
+            request('DELETE', f'/api/v1/contacts/{i}', opener=scratch)
+    test('GET /api/v1/reminders lists open reminders of this account only', open_reminders_across_contacts)
 
     def merge_rejects_bad_bodies():
         assert_equal(status_of('POST', '/api/v1/merge', [1], opener=scratch), 400)

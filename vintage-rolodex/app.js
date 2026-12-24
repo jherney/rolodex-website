@@ -161,6 +161,7 @@
     store.mode = 'signedout';
     if (dialog.open) dialog.close(); // a session can end while a card's reminders are open
     contacts = [];
+    overdue = new Map();
     loading = false;
     rebuild();
     setStatus('Sign in to see your cards');
@@ -190,6 +191,7 @@
       $('#btn-signout').hidden = false;
       $('#btn-duplicates').hidden = false;
       rebuild();
+      void loadOverdue();
     } catch (err) {
       if (err.status === 401) return;
       useLocal();
@@ -311,11 +313,51 @@
     rebuild(keep);
   });
 
+  // Overdue reminders per card id (server only), and whether only those cards are shown
+  let overdue = new Map();
+  let overdueOnly = false;
+  const overdueBtn = $('#btn-overdue');
+  const matchesOverdue = (c) => !overdueOnly || overdue.has(c.id);
+  const countOverdue = (rows) => rows.filter((r) => !r.completed && readDue(r.due_date).overdue).length;
+
+  async function loadOverdue() {
+    let rows;
+    try {
+      rows = (await api('GET', '/api/v1/reminders')).reminders;
+    } catch (err) {
+      if (err.status !== 401) toast('Couldn’t check for overdue reminders.');
+      return;
+    }
+    if (store.mode !== 'server') return; // signed out meanwhile
+    overdue = new Map();
+    for (const r of rows) {
+      const late = countOverdue([r]);
+      if (late) overdue.set(r.contact_id, (overdue.get(r.contact_id) || 0) + late);
+    }
+    rebuild(currentId());
+  }
+
+  function renderOverdueFilter() {
+    const count = contacts.filter((c) => overdue.has(c.id)).length;
+    if (!count) overdueOnly = false;
+    overdueBtn.hidden = !count;
+    overdueBtn.textContent = `Overdue (${count})`;
+    overdueBtn.setAttribute('aria-pressed', String(overdueOnly));
+  }
+
+  overdueBtn.addEventListener('click', () => {
+    const keep = currentId();
+    overdueOnly = !overdueOnly;
+    target = 0;
+    rebuild(keep);
+  });
+
   function rebuild(keepId) {
     const q = searchEl.value.trim().toLowerCase();
     renderTagFilter();
+    renderOverdueFilter();
     view = contacts
-      .filter((c) => matchesTag(c) && matchesSearch(c))
+      .filter((c) => matchesTag(c) && matchesOverdue(c) && matchesSearch(c))
       .sort((a, b) => sortKey(a).localeCompare(sortKey(b)));
 
     drum.textContent = '';
@@ -398,6 +440,10 @@
     }
     if (c.starred) name.appendChild(el('span', 'star', '★'));
     face.appendChild(name);
+    if (overdue.has(c.id)) {
+      face.classList.add('has-overdue');
+      face.appendChild(el('span', 'review-badge card-overdue', `${overdue.get(c.id)} overdue`));
+    }
 
     const ul = el('ul', 'card-lines');
     const role = [c.title, c.company].filter(Boolean).join(' — ');
@@ -786,6 +832,7 @@
     dialog.close();
     if (!matchesSearch(c)) searchEl.value = '';
     if (!matchesTag(c)) tagFilter = '';
+    if (!matchesOverdue(c)) overdueOnly = false;
     rebuild(c.id);
     stage.focus();
   });
@@ -858,9 +905,13 @@
 
   function renderReminders(rows) {
     const open = rows.filter((r) => !r.completed);
-    const overdue = open.filter((r) => readDue(r.due_date).overdue).length;
+    const late = countOverdue(rows);
+    if (late !== (overdue.get(editingId) || 0)) { // keep the card on the desk in step
+      if (late) overdue.set(editingId, late); else overdue.delete(editingId);
+      rebuild(currentId());
+    }
     $('#reminders-summary').textContent = !rows.length ? 'None yet.'
-      : `${open.length} to do${overdue ? `, ${overdue} overdue` : ''}${rows.length > open.length ? `, ${rows.length - open.length} done` : ''}.`;
+      : `${open.length} to do${late ? `, ${late} overdue` : ''}${rows.length > open.length ? `, ${rows.length - open.length} done` : ''}.`;
     $('#reminder-rows').replaceChildren(...rows.map((r) => {
       const due = readDue(r.due_date);
       const late = !r.completed && due.overdue;
@@ -1028,7 +1079,7 @@
 
   function renderImportReview({ rows, counts }) {
     const willFile = counts.new + counts.possible;
-    $('#import-summary').textContent = `${counts.total} in the file: ${counts.new} new, ${counts.possible} sharing a name with a card you have (filed), ${counts.skipped} already on your rolodex (skipped).`;
+    $('#import-summary').textContent = `${counts.total} in the file: ${counts.new} new, ${counts.possible} possibly on a card you have (filed), ${counts.skipped} already on your rolodex (skipped).`;
     const confirmBtn = $('#btn-import-confirm');
     confirmBtn.textContent = `File ${willFile}`;
     confirmBtn.disabled = willFile === 0;
@@ -1069,6 +1120,7 @@
     const rows = await api('GET', API);
     contacts = rows.map(fromServer).filter(Boolean);
     rebuild(currentId());
+    void loadOverdue(); // a merge moves reminders between cards
   }
 
   async function openDuplicates() {
