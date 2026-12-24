@@ -508,6 +508,11 @@ body {
 .reminder.done strong { text-decoration: line-through; font-weight: normal; }
 .review-item.overdue .review-badge { color: #fff0ec; background: var(--red); border-color: var(--red); font-weight: 700; }
 
+/* Edit button on the open card, beside the first two lines */
+.card-edit { position: absolute; top: 50px; right: 12px; min-width: 56px; min-height: 40px; padding: 6px 12px; }
+.card:not(.front) .card-edit { visibility: hidden; }
+.card-lines li:nth-child(-n+2) { padding-right: 72px; }
+
 /* On the desk: a badge on the card, and the toolbar button that shows only those cards */
 .card .card-overdue { position: absolute; top: 12px; right: 12px; color: #fff0ec; background: var(--red); border-color: var(--red); }
 .has-overdue .card-name { padding-right: 96px; }

@@ -445,6 +445,13 @@
       face.appendChild(el('span', 'review-badge card-overdue', `${overdue.get(c.id)} overdue`));
     }
 
+    // Pointer presses reach it through clickCard(); this listener serves the keyboard and screen readers
+    const editBtn = el('button', 'btn card-edit', 'Edit');
+    editBtn.type = 'button';
+    editBtn.setAttribute('aria-label', `Edit ${[c.first, c.last].filter(Boolean).join(' ') || c.company}`);
+    editBtn.addEventListener('click', () => openEditor(c));
+    face.appendChild(editBtn);
+
     const ul = el('ul', 'card-lines');
     const role = [c.title, c.company].filter(Boolean).join(' — ');
     if (role && (c.first || c.last)) ul.appendChild(line('', role));
@@ -699,6 +706,7 @@
     const idx = cardIndexAt(e);
     if (idx < 0) return;
     if (idx !== Math.round(pos)) return goTo(idx);
+    if (inside(e, cardEls[idx].querySelector('.card-edit').getBoundingClientRect())) return openEditor(view[idx]);
     const hit = [...cardEls[idx].querySelectorAll('.copy')].find((n) => inside(e, n.getBoundingClientRect()));
     if (hit) void copyText(hit);
   }
@@ -780,6 +788,7 @@
   $('#btn-tag-add').addEventListener('click', () => { addTypedTags(); tagInput.focus(); });
 
   function openEditor(c) {
+    if (dialog.open) return; // one press can arrive both as a pointer press and as a click
     editingId = c ? c.id : null;
     $('#editor-title').textContent = c ? 'Edit Card' : 'New Card';
     $('#btn-delete').hidden = !c;

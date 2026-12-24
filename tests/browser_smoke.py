@@ -276,6 +276,20 @@ class Journeys:
         self.expect(self.front()).to_contain_text('Difference Engines')
         self.expect(self.front()).to_contain_text('(555) 010-4242')
 
+    def edit_button_on_a_phone(self):
+        self.page.set_viewport_size({'width': 390, 'height': 844})
+        try:
+            # By position, like edit_card
+            box = self.front().locator('.card-edit').bounding_box()
+            self.page.mouse.click(box['x'] + box['width'] / 2, box['y'] + box['height'] / 2)
+            self.expect(self.field('last')).to_have_value('Quillfeather')
+            self.expect(self.page.locator('#editor')).to_be_visible()
+            self.settle()
+            self.page.locator('#btn-cancel').click()
+            self.expect(self.page.locator('#editor')).to_be_hidden()
+        finally:
+            self.page.set_viewport_size({'width': 1280, 'height': 900})
+
     def delete_card(self):
         editor, delete = self.page.locator('#editor'), self.page.locator('#btn-delete')
         armed = re.compile('again', re.IGNORECASE)
@@ -454,6 +468,7 @@ def run(page, expect):
     j.test('create a card', j.create_card)
     j.test('the card survives a reload', j.card_survives_reload)
     j.test('edit the card', j.edit_card)
+    j.test('the Edit button opens the card at phone size', j.edit_button_on_a_phone)
     j.test('deleting needs a second confirming click', j.delete_card)
 
     print('\n[Import, search, duplicates, tags, reminders, export]')
