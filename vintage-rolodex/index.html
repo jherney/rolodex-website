@@ -16,6 +16,10 @@
         <span class="sr">Search</span>
         <input id="search" type="search" placeholder="Find a card…" autocomplete="off">
       </label>
+      <label class="tag-filter" id="tag-filter-field" hidden>
+        <span class="sr">Filter by tag</span>
+        <select id="tag-filter" title="Show only cards with this tag"></select>
+      </label>
       <button id="btn-new" class="btn primary" title="New card (+)">+ New Card</button>
       <button id="btn-sound" class="btn" title="Toggle click sound" aria-pressed="true">🔊</button>
       <button id="btn-export" class="btn" title="Export contacts as JSON">Export</button>
@@ -65,6 +69,15 @@
         <label>Email<input name="email" type="email" autocomplete="off"></label>
         <label class="wide">Address<input name="address" autocomplete="off"></label>
         <label class="wide">Notes<textarea name="notes" rows="3"></textarea></label>
+        <div class="wide">
+          <label for="tag-input">Tags</label>
+          <ul class="tag-list" id="tag-list" aria-label="Tags on this card"></ul>
+          <div class="tag-entry">
+            <input id="tag-input" list="tag-options" placeholder="Add a tag…" autocomplete="off">
+            <button type="button" id="btn-tag-add" class="btn">Add Tag</button>
+          </div>
+          <datalist id="tag-options"></datalist>
+        </div>
       </div>
       <p class="form-error" id="form-error" role="alert"></p>
       <div class="actions">
@@ -72,6 +85,21 @@
         <span class="spacer"></span>
         <button type="button" id="btn-cancel" class="btn">Cancel</button>
         <button type="submit" id="btn-save" class="btn primary">File It</button>
+      </div>
+    </form>
+    <!-- Reminders of a saved card: each change is saved at once, apart from File It / Cancel -->
+    <form id="reminder-form" class="index-card form-card reminders" aria-labelledby="reminders-title" hidden>
+      <div class="card-head"><h2 id="reminders-title" tabindex="-1">Reminders</h2></div>
+      <p class="review-summary" id="reminders-summary" role="status"></p>
+      <ul class="review-list" id="reminder-rows"></ul>
+      <div class="grid">
+        <label>Remind me to<input name="reminder_title" maxlength="255" autocomplete="off" required></label>
+        <label>Due<input name="reminder_due" type="date" required></label>
+      </div>
+      <p class="form-error" id="reminder-error" role="alert"></p>
+      <div class="actions">
+        <span class="spacer"></span>
+        <button type="submit" id="btn-reminder-add" class="btn">Add Reminder</button>
       </div>
     </form>
   </dialog>

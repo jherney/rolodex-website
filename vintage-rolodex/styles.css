@@ -100,6 +100,19 @@ body {
   box-shadow: inset 0 2px 4px rgba(0,0,0,0.25);
 }
 
+.tag-filter select {
+  font: inherit;
+  font-size: 15px;
+  max-width: 200px;
+  padding: 8px 10px;
+  border: 1px solid #2b1b0e;
+  border-radius: 4px;
+  background: var(--paper);
+  color: var(--ink);
+  color-scheme: light;
+}
+.tag-filter select.active { background: var(--brass-1); font-weight: 700; }
+
 .btn {
   font: inherit;
   font-size: 14px;
@@ -126,7 +139,7 @@ body {
   background: linear-gradient(180deg, #c0473e, #85251f);
   border-color: #5b1712;
 }
-.btn:focus-visible, .search input:focus-visible { outline: 2px solid var(--brass-1); outline-offset: 2px; }
+.btn:focus-visible, .search input:focus-visible, .tag-filter select:focus-visible { outline: 2px solid var(--brass-1); outline-offset: 2px; }
 
 /* ---------- Desk / device ---------- */
 .desk {
@@ -448,6 +461,53 @@ body {
 .actions { display: flex; gap: 8px; margin-top: 8px; }
 .actions .spacer { flex: 1; }
 
+/* ---------- Tags ---------- */
+.tag {
+  padding: 1px 6px;
+  border: 1px solid var(--brass-2);
+  border-radius: 3px;
+  background: rgba(243, 217, 139, 0.45);
+  color: var(--ink);
+  font-size: 12px;
+}
+.tag-list { display: flex; flex-wrap: wrap; gap: 6px; margin: 4px 0 0; padding: 0; list-style: none; }
+.tag-list:empty { display: none; }
+.tag-list .tag {
+  display: flex;
+  align-items: center;
+  max-width: 100%;
+  padding: 0 0 0 8px;
+  font-family: "Special Elite", "Courier New", monospace;
+  font-size: 14px;
+  overflow-wrap: anywhere;
+}
+.tag-list button {
+  flex-shrink: 0;
+  width: 28px; height: 28px;
+  padding: 0;
+  border: none;
+  background: none;
+  color: var(--red);
+  font: inherit;
+  font-size: 18px;
+  cursor: pointer;
+}
+.tag-list button:focus-visible { outline: 2px solid var(--red); outline-offset: -2px; }
+.tag-entry { display: flex; gap: 8px; align-items: end; margin-top: 4px; }
+.tag-entry input { flex: 1; min-width: 0; }
+
+/* ---------- Reminders: a second card under the editor's ---------- */
+.reminders { margin-top: 12px; }
+.reminders h2:focus { outline: none; }
+.reminders .review-list { max-height: none; margin: 4px 0; }
+.reminders input[type="date"] { color-scheme: light; }
+.reminder { flex-wrap: wrap; }
+.reminder .review-main { flex: 1 1 150px; }
+.reminder-actions { display: flex; gap: 6px; }
+.reminder .btn { padding: 6px 10px; font-size: 13px; }
+.reminder.done strong { text-decoration: line-through; font-weight: normal; }
+.review-item.overdue .review-badge { color: #fff0ec; background: var(--red); border-color: var(--red); font-weight: 700; }
+
 /* ---------- Status, empty state, toast ---------- */
 .status {
   font-size: 12px;
@@ -548,6 +608,8 @@ body {
   .tools { width: 100%; }
   .search { flex: 1 1 100%; }
   .search input { width: 100%; }
+  .tag-filter { flex: 1 1 100%; }
+  .tag-filter select { width: 100%; max-width: none; }
   .device { --axis-y: 300px; width: calc(var(--card-w) + 40px); height: 410px; }
   .wheel { top: calc(var(--axis-y) - 28px); width: 56px; height: 56px; }
   .wheel .hub { inset: 14px; }

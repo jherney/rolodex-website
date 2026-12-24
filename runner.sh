@@ -17,7 +17,8 @@ Usage: ./runner.sh <command>
   up     Start a fresh throwaway stack (own database), wait for /ready, run the smoke tests
   down   Stop the stack and delete its database and images
   smoke  Run the smoke tests against the running stack (rerun 'up' after editing code)
-  test   up, then the failure-path checks, then down (what CI runs)
+  browser  Run the browser tests against the running stack (skipped without Playwright)
+  test   up, then the browser tests and failure-path checks, then down (what CI runs)
 
 Exit codes: 0 pass, 1 tests failed, 2 Docker missing, 3 stack never became ready, 4 build failed.
 Stack for this checkout: $PROJECT
@@ -80,20 +81,39 @@ wait_ready() {
   result_fail ready 3 "stack $PROJECT not ready after 90s; /ready said ${body:-nothing}. Next: docker compose -p $PROJECT logs app"
 }
 
+clear_signup_throttle() {
+  compose exec -T db psql -U "${ROLODEX_DB_USER:-rolodex}" -d "${ROLODEX_DB_NAME:-rolodex}" -Atc \
+    "DELETE FROM login_failures WHERE key LIKE 'signup-ip:%'" >/dev/null 2>&1 || true
+}
+
 run_smoke() {
   local url rc=0
   url="$(base_url)" || result_fail smoke 3 "no running stack for this checkout; start one with ./runner.sh up"
   BASE_URL="$url" "$PY" "$ROOT_DIR/tests/api_integration_smoke.py" || rc=$?
   # The suite exhausts this address's sign-up throttle on purpose; clear it so the stack can be
   # used by hand (the counter lives in the database and survives an app restart).
-  compose exec -T db psql -U "${ROLODEX_DB_USER:-rolodex}" -d "${ROLODEX_DB_NAME:-rolodex}" -Atc \
-    "DELETE FROM login_failures WHERE key LIKE 'signup-ip:%'" >/dev/null 2>&1 || true
+  clear_signup_throttle
   case "$rc" in
     0) ;;
     2) result_fail smoke 3 "the smoke tests found no server at $url; check: docker compose -p $PROJECT ps" ;;
     *) result_fail smoke 1 "smoke tests failed (failing tests marked ✗ above)" ;;
   esac
   curl -sf -o /dev/null "$url/vintage/" || result_fail smoke 1 "$url/vintage/ is not served"
+}
+
+# Web UI journeys in a real browser. The script skips itself when Playwright is missing, unless
+# ROLODEX_REQUIRE_BROWSER is set (CI sets it).
+run_browser() {
+  local url rc=0
+  url="$(base_url)" || result_fail browser 3 "no running stack for this checkout; start one with ./runner.sh up"
+  # Each run signs up an account; repeated runs against one stack must not hit the throttle
+  clear_signup_throttle
+  BASE_URL="$url" "$PY" "$ROOT_DIR/tests/browser_smoke.py" || rc=$?
+  case "$rc" in
+    0) ;;
+    2) result_fail browser 3 "the browser tests found no server at $url; check: docker compose -p $PROJECT ps" ;;
+    *) result_fail browser 1 "browser tests failed (see the lines marked ✗ or FAILED above)" ;;
+  esac
 }
 
 # Production must refuse to start without ROLODEX_SECRET_KEY, before touching the database
@@ -126,7 +146,8 @@ case "${1:-}" in
   up)    start_stack; wait_ready; run_smoke; result_pass ;;
   down)  stop_stack ;;
   smoke) run_smoke; result_pass ;;
-  test)  start_stack; wait_ready; run_smoke; run_checks; url="$(base_url)"; stop_stack
+  browser) run_browser; result_pass ;;
+  test)  start_stack; wait_ready; run_smoke; run_browser; run_checks; url="$(base_url)"; stop_stack
          echo "RESULT: pass url=$url project=$PROJECT elapsed=$((SECONDS - START))s (stack removed)" ;;
   -h|--help|help) usage ;;
   *) usage >&2; exit 1 ;;

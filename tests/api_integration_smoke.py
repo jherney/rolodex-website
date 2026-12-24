@@ -33,6 +33,7 @@ def test(name, fn):
 
 
 import http.cookiejar
+import threading
 import time
 
 def new_opener():
@@ -94,7 +95,7 @@ def preflight():
 
 
 def main():
-    print(f'Rolodex API Integration Smoke Tests')
+    print('Rolodex API Integration Smoke Tests')
     print(f'Target: {BASE}')
     print()
     preflight()
@@ -165,7 +166,7 @@ def main():
     test('GET /get_contacts returns list', lambda: (
         assert_isinstance(request('GET', '/get_contacts'), list)
     ))
-    # Never post a real list here: /save_contacts replaces the whole contacts table
+    # Never post a real list with OPENER: /save_contacts replaces all of the account's contacts
     def save_contacts_rejects_non_list():
         request('POST', '/save_contacts', {'not': 'a list'}, expect=400)
     test('POST /save_contacts rejects non-list', save_contacts_rejects_non_list)
@@ -216,13 +217,63 @@ def main():
     test('GET /api/v1/contacts?tag= works', tag_filter)
 
     def update_contact():
-        nonlocal created_id
         result = request('PUT', f'/api/v1/contacts/{created_id}', {
             'name': 'Updated Test',
             'phone': '555-111-1111'
         })
         assert_equal(result['contact']['name'], 'Updated Test')
     test('PUT /api/v1/contacts/:id updates contact', update_contact)
+
+    def update_is_partial():
+        # The UI saves tags on their own, after a save that does not mention them
+        path = f'/api/v1/contacts/{created_id}'
+        assert_equal(request('PUT', path, {'tags': ['test', 'solo']})['contact']['name'], 'Updated Test')
+        assert_equal(request('PUT', path, {'phone': '555-2'})['contact']['tags'], ['test', 'solo'])
+        assert_equal(request('PUT', path, {'phone': None})['contact']['phone'], '')
+    test('PUT changes only the fields it is sent; null clears a text field', update_is_partial)
+
+    def bad_field_values_are_400():
+        path = f'/api/v1/contacts/{created_id}'
+        for body in ({'phone': '5' * 101}, {'name': 'n' * 256}, {'phone': 5551234}, {'phone': {'a': 1}},
+                     {'notes': 'nul\x00'}, {'tags': ['nul\x00']}, {'name': 'half \ud800'}):
+            assert_equal((body, status_of('POST', '/api/v1/contacts', {'name': 'Bad', **body})), (body, 400))
+            assert_equal((body, status_of('PUT', path, body)), (body, 400))
+        assert_equal(status_of('POST', '/api/v1/contacts', {'name': 'Bad', 'id': 'i' * 256}), 400)
+        assert_equal(status_of('GET', '/api/v1/contacts?search=%00'), 400)
+        assert_equal(status_of('DELETE', '/api/v1/contacts/a%00'), 400)
+        assert_in('phone', request('PUT', path, {'phone': '5' * 101}, expect=400)['error'])
+    test('wrong types, over-long values and unstorable text are a 400, not a 500', bad_field_values_are_400)
+
+    def bad_auth_values_are_400():
+        for route in ('signup', 'login'):
+            for email in ('a' * 400 + '@x.test', 'nul\x00@x.test'):
+                assert_equal(status_of('POST', f'/api/v1/auth/{route}',
+                                       {'email': email, 'password': 'correct-horse-battery'}, opener=anon), 400)
+    test('sign-up and sign-in reject emails the database cannot hold', bad_auth_values_are_400)
+
+    def search_wildcards_are_literal():
+        contact_id = request('POST', '/api/v1/contacts', {'name': 'Percy Cent', 'notes': '100% wool', 'tags': ['fabric']}, expect=201)['contact']['id']
+        names = lambda query: [c['name'] for c in request('GET', f'/api/v1/contacts?{query}')]
+        assert_equal(names('search=%25'), ['Percy Cent'])
+        assert_equal(names('search=_'), [])
+        assert_equal(names('search=percy&tag=FABRIC'), ['Percy Cent'])
+        assert_equal(names('search=percy&tag=test'), [])
+        request('DELETE', f'/api/v1/contacts/{contact_id}')
+    test('search treats % and _ literally and combines with tag', search_wildcards_are_literal)
+
+    def reminder_and_activity_input():
+        reminders, activities = (f'/api/v1/contacts/{created_id}/{kind}' for kind in ('reminders', 'activities'))
+        for body in ({'title': 't' * 256, 'due_date': '2026-12-01'}, {'title': 't', 'due_date': '2' * 51},
+                     {'title': 't', 'due_date': 'next spring'}, {'title': 't', 'due_date': '2026-02-31'}):
+            assert_equal((body, status_of('POST', reminders, body)), (body, 400))
+        for body in ({'type': 't' * 51, 'subject': 's'}, {'type': 'call', 'subject': 's' * 256},
+                     {'type': 'call', 'subject': 's', 'timestamp': 'yesterday'}):
+            assert_equal((body, status_of('POST', activities, body)), (body, 400))
+        for due in ('2026-12-01', '2026-12-01T09:30', '2026-12-01T09:30:00.000Z'):
+            assert_equal(request('POST', reminders, {'title': 'ok', 'due_date': due}, expect=201)['due_date'], due)
+        assert_equal(len(request('GET', reminders)['reminders']), 3)
+        request('POST', activities, {'type': 'call', 'subject': 'ok'}, expect=201)
+    test('reminders and activities reject over-long text and invalid dates with a 400', reminder_and_activity_input)
 
     def get_tags():
         tags = request('GET', '/api/v1/tags')
@@ -232,7 +283,6 @@ def main():
     test('GET /api/v1/tags returns all tags', get_tags)
 
     def delete_contact():
-        nonlocal created_id
         result = request('DELETE', f'/api/v1/contacts/{created_id}')
         assert_equal(result['status'], 'ok')
     test('DELETE /api/v1/contacts/:id deletes contact', delete_contact)
@@ -248,13 +298,24 @@ def main():
     print('[Import]')
     import_opener = sign_up(f'smoke-import-{run_id}@example.test')
 
-    def upload_import(filename, data):
+    def upload(path, filename, data, opener, expect):
         boundary = f'----rolodex-smoke-{time.time_ns()}'
         body = (f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{filename}"\r\n'
                 'Content-Type: application/octet-stream\r\n\r\n').encode() + data + f'\r\n--{boundary}--\r\n'.encode()
-        req = urllib.request.Request(BASE + '/api/v1/import', data=body, method='POST',
+        req = urllib.request.Request(BASE + path, data=body, method='POST',
                                      headers={'Content-Type': f'multipart/form-data; boundary={boundary}'})
-        return json.loads(import_opener.open(req, timeout=10).read().decode())
+        try:
+            resp = opener.open(req, timeout=10)
+        except urllib.error.HTTPError as e:
+            resp = e
+        assert_equal(resp.code, expect)
+        return json.loads(resp.read().decode())
+
+    def upload_import(filename, data, opener=import_opener, expect=200):
+        return upload('/api/v1/import', filename, data, opener, expect)
+
+    def preview_import(filename, data, expect=200):
+        return upload('/api/v1/import/preview', filename, data, import_opener, expect)
 
     ann_vcf = b'BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Ann Lee\r\nTEL:5551234\r\nEMAIL:ann@x.test\r\nEND:VCARD\r\n'
     test('vCard import creates the contact', lambda: assert_equal(upload_import('a.vcf', ann_vcf)['new'], 1))
@@ -278,14 +339,6 @@ def main():
         request('POST', '/api/v1/contacts', {'name': 'Eve One Two', 'email': 'SHARED@x.test'}, expect=201, opener=import_opener),
         assert_in('email match', json.dumps(request('GET', '/api/v1/duplicates', opener=import_opener)))))
 
-    def preview_import(filename, data):
-        boundary = f'----rolodex-smoke-{time.time_ns()}'
-        body = (f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{filename}"\r\n'
-                'Content-Type: application/octet-stream\r\n\r\n').encode() + data + f'\r\n--{boundary}--\r\n'.encode()
-        req = urllib.request.Request(BASE + '/api/v1/import/preview', data=body, method='POST',
-                                     headers={'Content-Type': f'multipart/form-data; boundary={boundary}'})
-        return json.loads(import_opener.open(req, timeout=10).read().decode())
-
     def preview_writes_nothing():
         before = len(request('GET', '/api/v1/contacts', opener=import_opener))
         preview = preview_import('p.csv', b'name,email\nPam Quill,pam@x.test\nDan Fox,dan@x.test\n')
@@ -305,6 +358,120 @@ def main():
         assert_in('kept note', merged['notes'])
         assert_in('other note', merged['notes'])
     test('merge with keep_existing keeps the survivor and fills blanks', merge_keeps_survivor)
+
+    # Throwaway account whose whole list the next tests replace
+    scratch = sign_up(f'smoke-scratch-{run_id}@example.test')
+    cards = lambda: request('GET', '/api/v1/contacts', opener=scratch)
+    as_json = lambda *contacts: json.dumps(contacts).encode()
+
+    def import_converts_foreign_json():
+        assert_equal(upload_import('n.json', as_json(
+            {'id': 1, 'name': 'Ida One', 'phone': 5551001, 'email': None, 'tags': [7, None]}), scratch)['new'], 1)
+        ida = cards()[0]
+        assert_equal((ida['phone'], ida['email'], ida['tags']), ('5551001', '', ['7']))
+    test('JSON import accepts numeric ids and phones and null fields', import_converts_foreign_json)
+
+    def bad_import_files_are_400():
+        before = cards()
+        for name, data in (('t.json', as_json({'name': 'Ty', 'tags': 'work'})),
+                           ('i.json', as_json({'name': 'Ty', 'id': {'a': 1}})),
+                           ('p.csv', b'name,phone\nTy,' + b'5' * 101),
+                           ('z.csv', b'name,phone\nT\x00y,5'),
+                           ('f.csv', b'name,notes\nTy,' + b'n' * 140000)):
+            upload_import(name, data, scratch, expect=400)
+            preview_import(name, data, expect=400)
+        # Year 10000 fits in Postgres but not in Python, so reading it back used to fail
+        for stamp in ('nope', '10000-01-01'):
+            assert_in('Ty', upload_import('d.json', as_json({'name': 'Ty', 'createdAt': stamp}), scratch, expect=400)['error'])
+        # The list must still load: tags stored as a string used to turn every later read into a 500
+        assert_equal(cards(), before)
+    test('an import that cannot be stored is a 400 and leaves the list readable', bad_import_files_are_400)
+
+    def vcard_with_parameters():
+        upload_import('q.vcf', b'BEGIN:VCARD\r\nVERSION:3.0\r\nN;CHARSET=UTF-8:Ray;Quinn;;;\r\nFN;CHARSET=UTF-8:Quinn Ray\r\n'
+                               b'item1.TEL;TYPE=CELL:5551002\r\nTEL:5551003\r\n 99\r\nEND:VCARD\r\n', scratch)
+        assert_equal([c['phone'] for c in cards() if c['name'] == 'Quinn Ray'], ['5551002'])
+    test('vCard import reads grouped and parameterised properties', vcard_with_parameters)
+
+    def vcard_round_trip():
+        card = {'name': 'Rae Lee, Jr.', 'company': 'Smith; Sons, Ltd', 'title': 'VP, Ops', 'phone': '5551004',
+                'address': '1 Main St\nSpringfield; IL', 'notes': 'Paris, France; C:\\new\nsecond line ' + 'a few words ' * 20 + 'end'}
+        contact_id = request('POST', '/api/v1/contacts', card, expect=201, opener=scratch)['contact']['id']
+        vcf = request('POST', '/api/v1/bulk', {'action': 'export', 'ids': [contact_id], 'format': 'vcard'}, opener=scratch)
+        assert max(len(line.encode()) for line in vcf.split('\r\n')) <= 75, 'long vCard lines must be folded'
+        request('DELETE', f'/api/v1/contacts/{contact_id}', opener=scratch)
+        upload_import('r.vcf', vcf.encode(), scratch)
+        back = next(c for c in cards() if c['phone'] == card['phone'])
+        assert_equal({k: back[k] for k in card}, card)
+    test('a vCard export imports back unchanged', vcard_round_trip)
+
+    def long_vcard_line_is_quick():
+        started = time.monotonic()
+        preview_import('slow.vcf', b'BEGIN:VCARD\r\nFN:Slow Line\r\nADR:;;' + b'a' * 16000 + b'\\\r\nEND:VCARD\r\n')
+        assert time.monotonic() - started < 5, 'one long line held up the server'
+    test('a long vCard line ending in a backslash is read quickly', long_vcard_line_is_quick)
+
+    def bad_legacy_lists_are_refused():
+        before = cards()
+        for body, code in ((['x'], 400), ([{'name': 'x', 'tags': 'work'}], 400), ([{'name': 'x', 'createdAt': 'nope'}], 400),
+                           ([{'id': 'twice', 'name': 'x'}, {'id': 'twice', 'name': 'y'}], 409)):
+            assert_equal((body, status_of('POST', '/save_contacts', body, opener=scratch)), (body, code))
+        assert_equal(cards(), before)
+        request('POST', '/save_contacts', [{'name': 'No Id', 'phone': None}], opener=scratch)
+        assert_equal([c['name'] for c in cards()], ['No Id'])
+    test('/save_contacts refuses a bad list and keeps the old one', bad_legacy_lists_are_refused)
+
+    def replaced_contacts_take_their_reminders():
+        body = {'id': f'reused-{run_id}', 'name': 'Reused Id'}
+        request('POST', '/save_contacts', [body], opener=scratch)
+        path = f"/api/v1/contacts/{body['id']}/reminders"
+        request('POST', path, {'title': 'private', 'due_date': '2026-12-01'}, expect=201, opener=scratch)
+        request('POST', '/save_contacts', [body], opener=scratch)
+        assert_equal(len(request('GET', path, opener=scratch)['reminders']), 1)
+        request('POST', '/save_contacts', [], opener=scratch)
+        request('POST', '/api/v1/contacts', body, expect=201, opener=other)
+        assert_equal(request('GET', path, opener=other)['reminders'], [])
+        request('DELETE', f"/api/v1/contacts/{body['id']}", opener=other)
+    test('reminders of a contact dropped by /save_contacts never reach another account', replaced_contacts_take_their_reminders)
+
+    def merge_rejects_bad_bodies():
+        assert_equal(status_of('POST', '/api/v1/merge', [1], opener=scratch), 400)
+        assert_equal(status_of('POST', '/api/v1/merge', {'primary_id': 'a', 'secondary_id': 'b', 'fields': 5}, opener=scratch), 400)
+    test('merge rejects a list body and non-list fields with a 400', merge_rejects_bad_bodies)
+
+    def merge_repairs_links():
+        ids = [f'link-{run_id}-{n}' for n in 'pst']
+        p, s, t = ids
+        request('POST', '/save_contacts', [
+            {'id': p, 'name': 'Pat Link', 'linked_contacts': [s]}, {'id': s, 'name': 'Pat Link', 'linked_contacts': [p, t]},
+            {'id': t, 'name': 'Tam Link', 'linked_contacts': [p, s]}], opener=scratch)
+        request('POST', f'/api/v1/contacts/{s}/reminders', {'title': 'moves', 'due_date': '2026-12-01'}, expect=201, opener=scratch)
+        request('POST', '/api/v1/merge', {'primary_id': p, 'secondary_id': s}, opener=scratch)
+        assert_equal({c['id']: c['linked_contacts'] for c in cards()}, {p: [t], t: [p]})
+        assert_equal([r['title'] for r in request('GET', f'/api/v1/contacts/{p}/reminders', opener=scratch)['reminders']], ['moves'])
+    test('merge leaves no self-links or repeated links and moves reminders', merge_repairs_links)
+
+    def merge_keeps_contacts_added_meanwhile():
+        ids = [f'race-{run_id}-{i}' for i in range(500)]
+        request('POST', '/save_contacts', [{'id': i, 'name': i} for i in ids], opener=scratch)
+        added, merging = [], threading.Event()
+        merging.set()
+
+        def keep_adding():
+            while merging.is_set():
+                added.append(request('POST', '/api/v1/contacts', {'name': 'Meanwhile'}, expect=201, opener=scratch)['contact']['id'])
+        adder = threading.Thread(target=keep_adding)
+        adder.start()
+        try:
+            for secondary in ids[1:21]:
+                request('POST', '/api/v1/merge', {'primary_id': ids[0], 'secondary_id': secondary}, opener=scratch)
+        finally:
+            merging.clear()
+            adder.join()
+        kept = {c['id'] for c in cards()}
+        lost = [i for i in added if i not in kept]
+        assert added and not lost, f'{len(lost)} of {len(added)} contacts added during a merge were lost'
+    test('contacts added while a merge runs are kept', merge_keeps_contacts_added_meanwhile)
 
     # ── 6. Bulk operations ────────────────────────────────────────────
     print('[Bulk Operations]')
@@ -360,9 +527,21 @@ def main():
         assert_equal(post({}), 200)
     test('cross-site POSTs are rejected, same-origin and header-less ones pass', cross_site_writes_blocked)
 
+    def bulk_rejects_bad_bodies():
+        for body in ({'action': 'delete', 'ids': [1]}, {'action': 'export', 'ids': [{'a': 1}]},
+                     {'action': 'tag', 'ids': [bulk_contact_id], 'tag': None}, {'action': 'untag', 'ids': [bulk_contact_id], 'tag': 5}):
+            assert_equal((body, status_of('POST', '/api/v1/bulk', body)), (body, 400))
+    test('POST /api/v1/bulk rejects ids and tags that are not text with a 400', bulk_rejects_bad_bodies)
+
+    def bulk_untag():
+        request('POST', '/api/v1/bulk', {'action': 'untag', 'ids': [bulk_contact_id], 'tag': 'bulk-test'})
+        assert_equal([c['tags'] for c in request('GET', '/api/v1/contacts') if c['id'] == bulk_contact_id], [[]])
+    test('POST /api/v1/bulk untag works', bulk_untag)
+
     def bulk_delete():
-        result = request('POST', '/api/v1/bulk', {'action': 'delete', 'ids': [bulk_contact_id]})
+        result = request('POST', '/api/v1/bulk', {'action': 'delete', 'ids': [bulk_contact_id, 'no-such-contact']})
         assert_equal(result['status'], 'ok')
+        assert_equal(result['deleted'], 1)
     test('POST /api/v1/bulk delete works', bulk_delete)
 
 

@@ -141,6 +141,39 @@ def block_cross_site_writes():
         return jsonify({'error': 'cross-site request blocked'}), 403
     return None
 
+# ── Bad input ──────────────────────────────────────────────────────────
+
+class BadInput(ValueError):
+    """Request data we cannot use. The message is shown to people as the 400's `error`."""
+
+@app.errorhandler(BadInput)
+def handle_bad_input(e):
+    return jsonify({'error': str(e)}), 400
+
+def _storable(value):
+    """False when any string in a JSON value has a NUL or a lone surrogate: Postgres can store neither."""
+    pending = [value]
+    while pending:
+        v = pending.pop()
+        if isinstance(v, str):
+            if '\x00' in v or re.search('[\ud800-\udfff]', v):
+                return False
+        elif isinstance(v, dict):
+            pending += [*v.keys(), *v.values()]
+        elif isinstance(v, list):
+            pending += v
+    return True
+
+@app.before_request
+def reject_unstorable_text():
+    # One check for every route; get_json() caches, so the view does not parse the body again
+    try:
+        body = request.get_json(silent=True)
+    except RecursionError:
+        raise BadInput('the JSON is nested too deeply') from None
+    if not _storable([body, request.view_args, list(request.args.values())]):
+        raise BadInput('the text contains characters that cannot be stored')
+
 # ── Database helpers ───────────────────────────────────────────────────
 
 # Hosted Postgres integrations on Vercel set POSTGRES_URL (Supabase) or DATABASE_URL (Neon)
@@ -208,7 +241,7 @@ def init_db():
                 )
             """)
             # Per-contact reminders and activity log. contact_id has no foreign key on purpose:
-            # /save_contacts truncates contacts, and a cascade would wipe these rows with it.
+            # /save_contacts deletes and re-inserts contacts, and a cascade would wipe these rows.
             # Routes that delete or merge contacts remove or move these rows explicitly.
             cur.execute("""
                 CREATE TABLE IF NOT EXISTS reminders (
@@ -285,29 +318,104 @@ app.secret_key = SECRET_KEY or _stored_key
 def _new_id():
     return datetime.now().strftime('%Y%m%d%H%M%S%f') + os.urandom(4).hex()
 
-def _text(data, key):
-    """A stripped string field from request JSON; missing, null or non-string values become ''."""
-    value = data.get(key)
-    return value.strip() if isinstance(value, str) else ''
+# Contact text columns and their sizes in init_db(); None is unlimited TEXT
+CONTACT_TEXT_FIELDS = {
+    'name': 255, 'phone': 100, 'email': 255, 'address': None, 'notes': None, 'avatar': None,
+    'birthday': 50, 'company': 255, 'title': 255,
+}
+CONTACT_FIELDS = [*CONTACT_TEXT_FIELDS, 'tags', 'social', 'linked_contacts', 'starred']
 
-def _json_list(data, key):
-    """A JSONB list-of-strings field from request JSON, or None when the value has the wrong shape."""
+def _text(data, key, limit=None):
+    """A stripped string field from request JSON; missing or null becomes ''."""
     value = data.get(key)
-    if value is None or value == []:
+    if value is None:
+        return ''
+    if not isinstance(value, str):
+        raise BadInput(f'{key} must be text')
+    value = value.strip()
+    if limit and len(value) > limit:
+        raise BadInput(f'{key} must be {limit} characters or fewer')
+    return value
+
+def _date_text(data, key):
+    """An ISO 8601 date or date-time field, kept as sent; missing or null becomes ''."""
+    value = _text(data, key, 50)
+    if value:
+        try:
+            datetime.fromisoformat(value)
+        except ValueError:
+            raise BadInput(f'{key} must be a date like 2026-01-31') from None
+    return value
+
+def _is_text_list(value):
+    return isinstance(value, list) and all(isinstance(v, str) for v in value)
+
+def _json_list(data, key, items='strings'):
+    """A JSONB list-of-strings field from request JSON; missing or null becomes []."""
+    value = data.get(key)
+    if value is None:
         return []
-    if isinstance(value, list) and all(isinstance(v, str) for v in value):
-        # Keep original case (tags match case-insensitively), drop blanks and duplicates
-        return list(dict.fromkeys(v.strip() for v in value if v.strip()))
-    return None
+    if not _is_text_list(value):
+        raise BadInput(f'{key} must be a list of {items}')
+    # Keep original case (tags match case-insensitively), drop blanks and duplicates
+    return list(dict.fromkeys(v.strip() for v in value if v.strip()))
 
 def _json_object(data, key):
-    """A JSONB object field from request JSON, or None when the value is not an object."""
+    """A JSONB object field from request JSON; missing or null becomes {}."""
     value = data.get(key)
-    if value is None or value == {}:
+    if value is None:
         return {}
-    if isinstance(value, dict) and all(isinstance(v, str) for v in value.values()):
-        return value
-    return None
+    if not isinstance(value, dict) or not all(isinstance(v, str) for v in value.values()):
+        raise BadInput(f'{key} must be an object')
+    return value
+
+def _contact_fields(data, fields):
+    """The named contact fields from request JSON, checked and ready to store."""
+    values = {}
+    for field in fields:
+        if field == 'tags':
+            values[field] = _json_list(data, field)
+        elif field == 'linked_contacts':
+            values[field] = _json_list(data, field, 'contact IDs')
+        elif field == 'social':
+            values[field] = _json_object(data, field)
+        elif field == 'starred':
+            values[field] = bool(data.get(field))
+        else:
+            values[field] = _text(data, field, CONTACT_TEXT_FIELDS[field])
+    return values
+
+def clean_contact(c):
+    """A contact from a file or /save_contacts, checked and ready for insert_contact().
+
+    Other apps write numbers for ids and phones and nulls for blanks, so those are converted;
+    a value that still doesn't fit its column raises BadInput naming the contact."""
+    if not isinstance(c, dict):
+        raise BadInput('each contact must be an object')
+    if not _storable(c):
+        raise BadInput('a contact contains characters that cannot be stored')
+
+    def plain(value):
+        return str(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else value
+
+    data = dict(c)
+    for key in ('id', 'createdAt', 'updatedAt', *CONTACT_TEXT_FIELDS):
+        data[key] = plain(c.get(key))
+    for key in ('tags', 'linked_contacts'):
+        if isinstance(data.get(key), list):
+            data[key] = [plain(v) for v in data[key] if v is not None]
+        data[key] = data.get(key) or None
+    try:
+        contact = _contact_fields(data, [f for f in CONTACT_FIELDS if f != 'social'])
+        contact['social'] = data.get('social') or {}
+        if not isinstance(contact['social'], dict):
+            raise BadInput('social must be an object')
+        contact['id'] = _text(data, 'id', 255) or _new_id()
+        contact['createdAt'] = _text(data, 'createdAt')
+        contact['updatedAt'] = _text(data, 'updatedAt')
+    except BadInput as e:
+        raise BadInput(f"contact \"{str(data.get('name') or data.get('id') or 'without a name')[:60]}\": {e}") from None
+    return contact
 
 def current_user_id():
     return session.get('uid')
@@ -335,14 +443,25 @@ def _row_to_dict(row):
     # Rename created_at / updated_at to createdAt / updatedAt for API compat
     d['createdAt'] = _iso(d.pop('created_at', None))
     d['updatedAt'] = _iso(d.pop('updated_at', None))
-    # Ensure JSON fields are lists/dicts
-    if isinstance(d.get('tags'), str):
-        d['tags'] = json.loads(d['tags']) if d['tags'] else []
-    if isinstance(d.get('social'), str):
-        d['social'] = json.loads(d['social']) if d['social'] else {}
-    if isinstance(d.get('linked_contacts'), str):
-        d['linked_contacts'] = json.loads(d['linked_contacts']) if d['linked_contacts'] else []
+    # An older import could store the wrong JSON type; one such row must not break the whole list
+    for field in ('tags', 'linked_contacts'):
+        value = _decoded(d.get(field))
+        d[field] = [str(v) for v in value if v is not None] if isinstance(value, list) else []
+    social = _decoded(d.get('social'))
+    d['social'] = social if isinstance(social, dict) else {}
     return d
+
+def _decoded(value):
+    """psycopg2 decodes JSONB itself; a string here is JSON that was encoded twice, or not JSON at all."""
+    if isinstance(value, str):
+        try:
+            return json.loads(value)
+        except ValueError:
+            return None
+    return value
+
+# The tags column as an array even in a row where an older import stored something else
+_TAGS_ARRAY = "CASE WHEN jsonb_typeof(tags) = 'array' THEN tags ELSE '[]'::jsonb END"
 
 def load_contacts(uid):
     conn = get_db_conn()
@@ -380,15 +499,31 @@ def _contact_row_values(c, uid):
 def insert_contact(cur, c, uid, ignore_conflict=False):
     """Insert one contact for `uid`; the single definition used by the app, /api/v1/import and migrate_to_postgres."""
     conflict = ' ON CONFLICT (id) DO NOTHING' if ignore_conflict else ''
+    try:
+        cur.execute(
+            f"""
+            INSERT INTO contacts
+            (id, name, phone, email, address, tags, notes, avatar, birthday,
+             social, linked_contacts, starred, created_at, updated_at, company, title, user_id)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s){conflict}
+            RETURNING created_at, updated_at
+            """,
+            _contact_row_values(c, uid),
+        )
+        # Postgres stores years that Python cannot read back (10000, 44 BC). Reading the dates
+        # here refuses them now, instead of failing every later read of this account.
+        cur.fetchall()
+    except (psycopg2.DataError, ValueError, OverflowError):
+        raise BadInput(f"contact \"{c.get('name', '')[:60]}\": createdAt or updatedAt is not a valid date") from None
+
+def _update_contact(cur, contact_id, uid, values):
+    """Write checked field values to one of `uid`'s contacts; the updated row, or None when it isn't theirs."""
+    params = [json.dumps(v) if isinstance(v, (list, dict)) else v for v in values.values()]
     cur.execute(
-        f"""
-        INSERT INTO contacts
-        (id, name, phone, email, address, tags, notes, avatar, birthday,
-         social, linked_contacts, starred, created_at, updated_at, company, title, user_id)
-        VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s){conflict}
-        """,
-        _contact_row_values(c, uid),
-    )
+        f"UPDATE contacts SET {', '.join(f'{field} = %s' for field in values)}, updated_at = %s "
+        "WHERE id = %s AND user_id = %s RETURNING *",
+        [*params, datetime.now(), contact_id, uid])
+    return cur.fetchone()
 
 def _clean_contact_children(cur, contact_ids):
     """Delete reminders and activity whose contact is gone. Call after removing contacts:
@@ -397,13 +532,15 @@ def _clean_contact_children(cur, contact_ids):
     cur.execute("DELETE FROM activities a WHERE a.contact_id = ANY(%s) AND NOT EXISTS (SELECT 1 FROM contacts c WHERE c.id = a.contact_id)", (contact_ids,))
 
 def save_contacts(contacts, uid):
-    """Legacy atomic write: replace this user's contacts with the given list (used by /save_contacts and merge)."""
+    """Legacy atomic write: replace this user's contacts with the given list (used by /save_contacts)."""
     conn = get_db_conn()
     try:
         with conn.cursor() as cur:
-            cur.execute("DELETE FROM contacts WHERE user_id = %s", (uid,))
+            cur.execute("DELETE FROM contacts WHERE user_id = %s RETURNING id", (uid,))
+            old_ids = [r[0] for r in cur.fetchall()]
             for c in contacts:
                 insert_contact(cur, c, uid)
+            _clean_contact_children(cur, old_ids)
         conn.commit()
     finally:
         conn.close()
@@ -412,15 +549,11 @@ def save_contacts(contacts, uid):
 @app.route('/health', methods=['GET'])
 def health():
     """Health check endpoint for container orchestration."""
-    db_ok = False
     try:
-        conn = get_db_conn()
-        with conn.cursor() as cur:
-            cur.execute('SELECT 1')
-            db_ok = True
-        conn.close()
+        _db_rows('SELECT 1')
+        db_ok = True
     except Exception:
-        pass
+        db_ok = False
 
     return jsonify({
         'status': 'healthy' if db_ok else 'degraded',
@@ -430,12 +563,9 @@ def health():
 
 @app.route('/ready', methods=['GET'])
 def readiness():
-    """Readiness probe — verifies DB is reachable and contacts table exists."""
+    """Readiness probe — verifies the DB answers."""
     try:
-        conn = get_db_conn()
-        with conn.cursor() as cur:
-            cur.execute('SELECT 1')
-        conn.close()
+        _db_rows('SELECT 1')
         return jsonify({'status': 'ready'})
     except Exception as e:
         # Unauthenticated callers get no hostnames; the detail goes to the server log
@@ -489,7 +619,7 @@ def api_signup():
     data = request.get_json(silent=True)
     if not isinstance(data, dict):
         return jsonify({'error': 'expected a JSON object'}), 400
-    email = _text(data, 'email').lower()
+    email = _text(data, 'email', 255).lower()
     password = _password_from(data)
     if not _EMAIL_RE.match(email):
         return jsonify({'error': 'enter a valid email address'}), 400
@@ -628,7 +758,7 @@ def _record_login_failure(keys):
             for key, kind in zip(keys, ('email', 'ip')):
                 _bump_failure(cur, key, LOGIN_LIMITS[kind])
             # Forget counters that are long finished, so the table stays small
-            cur.execute(f"DELETE FROM login_failures WHERE window_start < now() - interval '1 day'")
+            cur.execute("DELETE FROM login_failures WHERE window_start < now() - interval '1 day'")
         conn.commit()
     finally:
         conn.close()
@@ -671,7 +801,7 @@ def api_login():
     data = request.get_json(silent=True)
     if not isinstance(data, dict):
         return jsonify({'error': 'expected a JSON object'}), 400
-    email = _text(data, 'email').lower()
+    email = _text(data, 'email', 255).lower()
     password = _password_from(data)
     keys = _login_keys(email)
     if _login_locked(keys):
@@ -728,7 +858,10 @@ def save_contacts_legacy():
     data = request.get_json(silent=True)
     if not isinstance(data, list):
         return jsonify({'error': 'expected a JSON list of contacts'}), 400
-    save_contacts(data, current_user_id())
+    try:
+        save_contacts([clean_contact(c) for c in data], current_user_id())
+    except psycopg2.IntegrityError:
+        return jsonify({'error': 'a contact id is repeated in the list or already in use'}), 409
     return jsonify({'status': 'ok', 'count': len(data)})
 
 # ── API v1 endpoints ───────────────────────────────────────────────────
@@ -744,27 +877,17 @@ def api_get_contacts():
     conn = get_db_conn()
     try:
         with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            where, params = ['user_id = %s'], [uid]
             if tag_filter:
                 # Tags keep their original case; match case-insensitively
-                cur.execute(
-                    """
-                    SELECT * FROM contacts
-                    WHERE user_id = %s
-                      AND EXISTS (SELECT 1 FROM jsonb_array_elements_text(tags) t WHERE LOWER(t) = %s)
-                    ORDER BY created_at
-                    """,
-                    (uid, tag_filter)
-                )
-            elif search:
-                # Every word must appear in some field (name, phone, email, address, notes, tags, company, title)
-                terms = search.split()
-                searchable = "LOWER(CONCAT_WS(' ', name, phone, email, address, notes, tags::text, company, title))"
-                cur.execute(
-                    f"SELECT * FROM contacts WHERE user_id = %s AND {' AND '.join([searchable + ' LIKE %s'] * len(terms))} ORDER BY created_at",
-                    [uid] + [f'%{term}%' for term in terms]
-                )
-            else:
-                cur.execute("SELECT * FROM contacts WHERE user_id = %s ORDER BY created_at", (uid,))
+                where.append(f"EXISTS (SELECT 1 FROM jsonb_array_elements_text({_TAGS_ARRAY}) t WHERE LOWER(t) = %s)")
+                params.append(tag_filter)
+            # Every word must appear in some field (name, phone, email, address, notes, tags, company, title)
+            for term in search.split():
+                where.append("LOWER(CONCAT_WS(' ', name, phone, email, address, notes, tags::text, company, title)) LIKE %s")
+                # % and _ are LIKE wildcards; search for them literally
+                params.append('%' + re.sub(r'([\\%_])', r'\\\1', term) + '%')
+            cur.execute(f"SELECT * FROM contacts WHERE {' AND '.join(where)} ORDER BY created_at", params)
             rows = cur.fetchall()
     finally:
         conn.close()
@@ -778,33 +901,12 @@ def api_add_contact():
     data = request.get_json(silent=True)
     if not isinstance(data, dict) or not _text(data, 'name'):
         return jsonify({'error': 'name is required'}), 400
-    tags = _json_list(data, 'tags')
-    social = _json_object(data, 'social')
-    linked = _json_list(data, 'linked_contacts')
-    if tags is None:
-        return jsonify({'error': 'tags must be a list of strings'}), 400
-    if social is None:
-        return jsonify({'error': 'social must be an object'}), 400
-    if linked is None:
-        return jsonify({'error': 'linked_contacts must be a list of contact IDs'}), 400
-
+    now = datetime.now().isoformat()
     contact = {
-        'id': _text(data, 'id') or _new_id(),
-        'name': _text(data, 'name'),
-        'phone': _text(data, 'phone'),
-        'email': _text(data, 'email'),
-        'address': _text(data, 'address'),
-        'tags': tags,
-        'notes': _text(data, 'notes'),
-        'avatar': _text(data, 'avatar'),
-        'birthday': _text(data, 'birthday'),
-        'social': social,
-        'linked_contacts': linked,
-        'starred': bool(data.get('starred', False)),
-        'company': _text(data, 'company'),
-        'title': _text(data, 'title'),
-        'createdAt': datetime.now().isoformat(),
-        'updatedAt': datetime.now().isoformat()
+        **_contact_fields(data, CONTACT_FIELDS),
+        'id': _text(data, 'id', 255) or _new_id(),
+        'createdAt': now,
+        'updatedAt': now,
     }
 
     conn = get_db_conn()
@@ -829,47 +931,14 @@ def api_update_contact(contact_id):
         return jsonify({'error': 'no data'}), 400
     if 'name' in data and not _text(data, 'name'):
         return jsonify({'error': 'name cannot be empty'}), 400
-    # Reject wrong-typed JSONB fields instead of storing a string where an array belongs
-    if 'tags' in data and _json_list(data, 'tags') is None:
-        return jsonify({'error': 'tags must be a list of strings'}), 400
-    if 'social' in data and _json_object(data, 'social') is None:
-        return jsonify({'error': 'social must be an object'}), 400
-    if 'linked_contacts' in data and _json_list(data, 'linked_contacts') is None:
-        return jsonify({'error': 'linked_contacts must be a list of contact IDs'}), 400
+    values = _contact_fields(data, [f for f in CONTACT_FIELDS if f in data])
+    if not values:
+        return jsonify({'error': 'no fields to update'}), 400
 
     conn = get_db_conn()
     try:
         with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
-            # Build dynamic update
-            fields = []
-            params = []
-            for field in ['name','phone','email','address','tags','notes',
-                          'avatar','birthday','social','linked_contacts','starred',
-                          'company','title']:
-                if field in data:
-                    fields.append(f"{field} = %s")
-                    if field in ('tags', 'linked_contacts'):
-                        params.append(json.dumps(_json_list(data, field)))
-                    elif field == 'social':
-                        params.append(json.dumps(_json_object(data, field)))
-                    elif field == 'starred':
-                        params.append(bool(data['starred']))
-                    else:
-                        params.append(data[field])
-
-            if not fields:
-                return jsonify({'error': 'no fields to update'}), 400
-
-            fields.append("updated_at = %s")
-            params.append(datetime.now().isoformat())
-            params.append(contact_id)
-            params.append(current_user_id())
-
-            cur.execute(
-                f"UPDATE contacts SET {', '.join(fields)} WHERE id = %s AND user_id = %s RETURNING *",
-                params
-            )
-            row = cur.fetchone()
+            row = _update_contact(cur, contact_id, current_user_id(), values)
             if not row:
                 return jsonify({'error': 'contact not found'}), 404
         conn.commit()
@@ -904,54 +973,52 @@ def api_bulk():
     ids = data.get('ids', [])
     if not ids or not isinstance(ids, list):
         return jsonify({'error': 'no contact IDs provided'}), 400
+    if not _is_text_list(ids):
+        return jsonify({'error': 'ids must be a list of contact IDs'}), 400
+    tag = _text(data, 'tag')
+    if action in ('tag', 'untag') and not tag:
+        return jsonify({'error': 'tag required'}), 400
 
     conn = get_db_conn()
     try:
         with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
             if action == 'delete':
                 cur.execute("DELETE FROM contacts WHERE id = ANY(%s) AND user_id = %s", (ids, uid))
+                deleted = cur.rowcount
                 _clean_contact_children(cur, ids)
                 conn.commit()
-                return jsonify({'status': 'ok', 'deleted': len(ids)})
+                return jsonify({'status': 'ok', 'deleted': deleted})
 
             elif action == 'tag':
-                tag = data.get('tag', '').strip()
-                if not tag:
-                    return jsonify({'error': 'tag required'}), 400
-                for cid in ids:
-                    cur.execute(
-                        """
-                        UPDATE contacts
-                        SET tags = (
-                            SELECT jsonb_agg(DISTINCT x)
-                            FROM jsonb_array_elements(tags || %s) x
-                        ),
-                        updated_at = %s
-                        WHERE id = %s AND user_id = %s
-                        """,
-                        (json.dumps([tag]), datetime.now().isoformat(), cid, uid)
-                    )
+                cur.execute(
+                    f"""
+                    UPDATE contacts
+                    SET tags = (
+                        SELECT jsonb_agg(DISTINCT x)
+                        FROM jsonb_array_elements({_TAGS_ARRAY} || %s) x
+                    ),
+                    updated_at = %s
+                    WHERE id = ANY(%s) AND user_id = %s
+                    """,
+                    (json.dumps([tag]), datetime.now(), ids, uid)
+                )
                 conn.commit()
                 return jsonify({'status': 'ok', 'tagged': tag})
 
             elif action == 'untag':
-                tag = data.get('tag', '').strip()
-                if not tag:
-                    return jsonify({'error': 'tag required'}), 400
-                for cid in ids:
-                    cur.execute(
-                        """
-                        UPDATE contacts
-                        SET tags = COALESCE((
-                            SELECT jsonb_agg(x)
-                            FROM jsonb_array_elements(tags) x
-                            WHERE x != %s::jsonb
-                        ), '[]'::jsonb),
-                        updated_at = %s
-                        WHERE id = %s AND user_id = %s
-                        """,
-                        (json.dumps(tag), datetime.now().isoformat(), cid, uid)
-                    )
+                cur.execute(
+                    f"""
+                    UPDATE contacts
+                    SET tags = COALESCE((
+                        SELECT jsonb_agg(x)
+                        FROM jsonb_array_elements({_TAGS_ARRAY}) x
+                        WHERE x != %s::jsonb
+                    ), '[]'::jsonb),
+                    updated_at = %s
+                    WHERE id = ANY(%s) AND user_id = %s
+                    """,
+                    (json.dumps(tag), datetime.now(), ids, uid)
+                )
                 conn.commit()
                 return jsonify({'status': 'ok', 'untagged': tag})
 
@@ -1063,8 +1130,11 @@ def _csv_value(row, *names):
             return value.strip()
     return ''
 
-def _read_import_file(file):
-    """Parse an uploaded JSON, CSV or vCard file into contact dicts. Returns (contacts, error)."""
+def _read_import_file():
+    """Parse the uploaded JSON, CSV or vCard file into contact dicts, or raise BadInput."""
+    file = request.files.get('file')
+    if not file:
+        raise BadInput('no file provided')
     filename = file.filename.lower()
     # utf-8-sig drops the BOM that Excel adds to CSV files, so the first header still reads "name"
     content = file.read().decode('utf-8-sig', errors='replace')
@@ -1073,18 +1143,19 @@ def _read_import_file(file):
     if filename.endswith('.json'):
         try:
             data = json.loads(content)
-        except json.JSONDecodeError as e:
-            return [], f'invalid JSON: {e}'
+        except (ValueError, RecursionError) as e:
+            raise BadInput(f'invalid JSON: {e}') from None
         if isinstance(data, dict):
             data = data.get('contacts')
         if isinstance(data, list):
             imported = [c for c in data if isinstance(c, dict)]
-            for c in imported:
-                c['id'] = c.get('id') or _new_id()
 
     elif filename.endswith('.csv'):
-        reader = csv.DictReader(io.StringIO(content))
-        for row in reader:
+        try:
+            table = list(csv.DictReader(io.StringIO(content)))
+        except csv.Error as e:
+            raise BadInput(f'invalid CSV: {e}') from None
+        for row in table:
             contact = {
                 'id': _new_id(),
                 'name': _csv_value(row, 'name', 'Name', 'NAME'),
@@ -1109,8 +1180,8 @@ def _read_import_file(file):
         imported = parse_vcard(content)
 
     if not imported:
-        return [], 'no valid contacts found in file'
-    return imported, None
+        raise BadInput('no valid contacts found in file')
+    return [clean_contact(c) for c in imported]
 
 def _plan_import(known, imported):
     """Classify each parsed contact against the user's existing contacts, without writing anything.
@@ -1152,26 +1223,14 @@ def _import_counts(rows):
 @login_required
 def api_import_preview():
     """Show what an import would do, without writing anything."""
-    file = request.files.get('file')
-    if not file:
-        return jsonify({'error': 'no file provided'}), 400
-    imported, error = _read_import_file(file)
-    if error:
-        return jsonify({'error': error}), 400
-    rows, _ = _plan_import(load_contacts(current_user_id()), imported)
+    rows, _ = _plan_import(load_contacts(current_user_id()), _read_import_file())
     return jsonify({'rows': rows, 'counts': _import_counts(rows)})
 
 @app.route('/api/v1/import', methods=['POST'])
 @login_required
 def api_import():
     """Import contacts from JSON, CSV, or vCard format."""
-    file = request.files.get('file')
-    if not file:
-        return jsonify({'error': 'no file provided'}), 400
-    imported, error = _read_import_file(file)
-    if error:
-        return jsonify({'error': error}), 400
-
+    imported = _read_import_file()
     uid = current_user_id()
     rows, to_add = _plan_import(load_contacts(uid), imported)
     counts = _import_counts(rows)
@@ -1190,6 +1249,8 @@ def api_import():
                     insert_contact(cur, c, uid)
                     new_count += 1
         conn.commit()
+    except BadInput:
+        raise  # nothing was committed; the message names the contact to fix
     except Exception as e:
         conn.rollback()
         return _server_error('import failed; try again', e)
@@ -1205,24 +1266,33 @@ def api_import():
     })
 
 
+def _vcard_text(value):
+    """Escape a text value for a vCard line."""
+    value = value.replace('\\', '\\\\').replace(',', '\\,').replace(';', '\\;')
+    return re.sub(r'\r\n|\r|\n', r'\\n', value)
+
+def _vcard_plain(value):
+    """Undo _vcard_text()."""
+    return re.sub(r'\\(.)', lambda m: '\n' if m[1] in 'nN' else m[1], value).strip()
+
+def _vcard_parts(value):
+    """Split a vCard value on its unescaped semicolons and unescape each part."""
+    # `.?` also accepts a lone trailing backslash; without it such a line takes quadratic time
+    return [_vcard_plain(p) for p in re.findall(r'((?:\\.?|[^\\;])*)(?:;|$)', value)]
+
 def parse_vcard(content):
     """Basic vCard 3.0/4.0 parser."""
     contacts = []
     current = None
-    for raw_line in content.split('\n'):
-        # Handle folded lines (starts with space or tab) — append to previous line
-        if raw_line.startswith(' ') or raw_line.startswith('\t'):
-            if current and current.get('_last_key'):
-                current[current['_last_key']] += raw_line.lstrip(' \t\r\n')
+    # A line break followed by one space or tab only folds a long line; the rest is the value
+    for line in re.sub(r'\r?\n[ \t]', '', content).split('\n'):
+        # [group.]PROPERTY[;PARAMS]:value, for example item1.TEL;TYPE=CELL:1234567890
+        head, _, val = line.partition(':')
+        prop = head.split(';')[0].rpartition('.')[2].strip().upper()
+        val = val.strip()
+        if not val:
             continue
-
-        line = raw_line.strip('\r\n')
-        if not line.strip():
-            if current is not None:
-                current['_last_key'] = None
-            continue
-
-        if line.startswith('BEGIN:VCARD'):
+        if prop == 'BEGIN' and val.upper() == 'VCARD':
             current = {
                 'id': _new_id(),
                 'name': '', 'phone': '', 'email': '', 'address': '',
@@ -1230,71 +1300,33 @@ def parse_vcard(content):
                 'social': {}, 'linked_contacts': [], 'company': '', 'title': '',
                 'createdAt': datetime.now().isoformat(),
                 'updatedAt': datetime.now().isoformat(),
-                '_last_key': None
             }
-        elif line.startswith('END:VCARD'):
-            if current and current['name']:
+        elif not current:
+            continue
+        elif prop == 'END':
+            if current['name']:
                 contacts.append(current)
             current = None
-        elif current:
-            # Parse common vCard fields
-            if line.startswith('FN:'):
-                current['name'] = line[3:].strip()
-                current['_last_key'] = 'name'
-            elif line.startswith('N:') and not current['name']:
-                # N:Family;Given;Middle;Prefix;Suffix — use Given Family
-                parts = line[2:].split(';')
-                given = parts[1].strip() if len(parts) > 1 else ''
-                family = parts[0].strip() if len(parts) > 0 else ''
-                current['name'] = f"{given} {family}".strip()
-                current['_last_key'] = 'name'
-            elif line.startswith('TEL'):
-                # TEL;TYPE=CELL:1234567890
-                val = line.split(':', 1)[1].strip() if ':' in line else line
-                if val and not current['phone']:
-                    current['phone'] = val
-                current['_last_key'] = 'phone'
-            elif line.startswith('EMAIL'):
-                val = line.split(':', 1)[1].strip() if ':' in line else line
-                if val and not current['email']:
-                    current['email'] = val
-                current['_last_key'] = 'email'
-            elif line.startswith('ORG:') and not current['company']:
-                # ORG:Company;Department — the first component is the company
-                current['company'] = line[4:].split(';')[0].strip()
-                current['_last_key'] = 'company'
-            elif line.startswith('TITLE:') and not current['title']:
-                current['title'] = line[6:].strip()
-                current['_last_key'] = 'title'
-            elif line.startswith('ADR'):
-                val = line.split(':', 1)[1].strip() if ':' in line else line
-                if val and not current['address']:
-                    parts = val.split(';')
-                    street = parts[2].strip() if len(parts) > 2 else ''
-                    city = parts[3].strip() if len(parts) > 3 else ''
-                    region = parts[4].strip() if len(parts) > 4 else ''
-                    code = parts[5].strip() if len(parts) > 5 else ''
-                    country = parts[6].strip() if len(parts) > 6 else ''
-                    addr = ' '.join(filter(None, [street, city, region, code, country]))
-                    current['address'] = addr
-                current['_last_key'] = 'address'
-            elif line.startswith('BDAY'):
-                val = line.split(':', 1)[1].strip() if ':' in line else line
-                if val and not current['birthday']:
-                    current['birthday'] = val
-                current['_last_key'] = 'birthday'
-            elif line.startswith('NOTE'):
-                val = line.split(':', 1)[1].strip() if ':' in line else line
-                if val:
-                    current['notes'] = (current['notes'] + ' ' + val).strip() if current['notes'] else val
-                current['_last_key'] = 'notes'
-            elif line.startswith('URL'):
-                val = line.split(':', 1)[1].strip() if ':' in line else line
-                if val and not current['avatar']:
-                    current['avatar'] = val
-                current['_last_key'] = 'avatar'
-            else:
-                current['_last_key'] = None
+        elif prop == 'FN':
+            current['name'] = _vcard_plain(val)
+        elif prop == 'N' and not current['name']:
+            # N:Family;Given;Middle;Prefix;Suffix — use Given Family
+            family, given = (_vcard_parts(val) + [''])[:2]
+            current['name'] = f"{given} {family}".strip()
+        elif prop == 'ORG' and not current['company']:
+            # ORG:Company;Department — the first component is the company
+            current['company'] = _vcard_parts(val)[0]
+        elif prop == 'ADR' and not current['address']:
+            # Skip the post office box and extended address; the rest is street to country
+            current['address'] = ' '.join(filter(None, _vcard_parts(val)[2:7]))
+        elif prop == 'NOTE':
+            current['notes'] = f"{current['notes']} {_vcard_plain(val)}".strip()
+        elif prop == 'TITLE' and not current['title']:
+            current['title'] = _vcard_plain(val)
+        else:
+            field = {'TEL': 'phone', 'EMAIL': 'email', 'BDAY': 'birthday', 'URL': 'avatar'}.get(prop)
+            if field and not current[field]:
+                current[field] = val
 
     return contacts
 
@@ -1328,27 +1360,27 @@ def export_vcard(contacts):
     for c in contacts:
         lines.append('BEGIN:VCARD')
         lines.append('VERSION:3.0')
-        lines.append(f"FN:{c.get('name','')}")
+        lines.append(f"FN:{_vcard_text(c['name'])}")
         if c.get('company'):
-            lines.append(f"ORG:{c.get('company','')}")
+            lines.append(f"ORG:{_vcard_text(c['company'])}")
         if c.get('title'):
-            lines.append(f"TITLE:{c.get('title','')}")
-        if c.get('phone'):
-            lines.append(f"TEL:{c.get('phone','')}")
-        if c.get('email'):
-            lines.append(f"EMAIL:{c.get('email','')}")
+            lines.append(f"TITLE:{_vcard_text(c['title'])}")
+        # Phone, email and birthday are not free text, so only a line break could damage the file
+        for prop, field in (('TEL', 'phone'), ('EMAIL', 'email')):
+            if c.get(field):
+                lines.append(f"{prop}:{' '.join(c[field].split())}")
         if c.get('address'):
             # ADR components: post office box; extended; street; locality; region; postal code; country.
             # The flat stored address goes in the street component so other address books keep it.
-            lines.append(f"ADR:;;{c.get('address','')};;;;")
+            lines.append(f"ADR:;;{_vcard_text(c['address'])};;;;")
         if c.get('birthday'):
-            lines.append(f"BDAY:{c.get('birthday','')}")
+            lines.append(f"BDAY:{' '.join(c['birthday'].split())}")
         if c.get('notes'):
-            note = c['notes'].replace('\\', '\\\\').replace('\n', '\\n').replace(',', '\\,').replace(';', '\\;')
-            lines.extend(_fold_vcard_line(f"NOTE:{note}"))
+            lines.append(f"NOTE:{_vcard_text(c['notes'])}")
         lines.append('END:VCARD')
         lines.append('')
 
+    lines = [part for line in lines for part in _fold_vcard_line(line)]
     mem = io.BytesIO('\r\n'.join(lines).encode('utf-8'))
     return send_file(mem, mimetype='text/vcard', as_attachment=True,
                      download_name='rolodex_contacts.vcf')
@@ -1380,17 +1412,13 @@ def api_tags():
     conn = get_db_conn()
     try:
         with conn.cursor() as cur:
-            cur.execute("SELECT tags FROM contacts WHERE user_id = %s", (current_user_id(),))
+            cur.execute(f"SELECT {_TAGS_ARRAY} FROM contacts WHERE user_id = %s", (current_user_id(),))
             all_tags = {}
-            for row in cur.fetchall():
-                tags = row[0]
-                if isinstance(tags, str):
-                    tags = json.loads(tags)
-                if isinstance(tags, list):
-                    for tag in tags:
-                        tag = tag.strip() if isinstance(tag, str) else ''
-                        if tag:
-                            all_tags[tag] = all_tags.get(tag, 0) + 1
+            for (tags,) in cur.fetchall():
+                for tag in tags:
+                    tag = tag.strip() if isinstance(tag, str) else ''
+                    if tag:
+                        all_tags[tag] = all_tags.get(tag, 0) + 1
             # Sort by frequency desc, then alphabetically
             sorted_tags = sorted(all_tags.items(), key=lambda x: (-x[1], x[0]))
             return jsonify([{'name': t, 'count': c} for t, c in sorted_tags])
@@ -1409,69 +1437,76 @@ MERGEABLE_FIELDS = ['name', 'phone', 'email', 'address', 'tags', 'notes', 'avata
 def api_merge():
     """Merge two contacts: keep all data from primary, overwrite with secondary's non-empty fields, then delete secondary."""
     data = request.get_json(silent=True)
-    if not data or not data.get('primary_id') or not data.get('secondary_id'):
+    if not isinstance(data, dict) or not data.get('primary_id') or not data.get('secondary_id'):
         return jsonify({'error': 'primary_id and secondary_id required'}), 400
-    if data['primary_id'] == data['secondary_id']:
+    primary_id, secondary_id = data['primary_id'], data['secondary_id']
+    if not _is_text_list([primary_id, secondary_id]):
+        return jsonify({'error': 'primary_id and secondary_id must be contact IDs'}), 400
+    if primary_id == secondary_id:
         # Merging a contact into itself would delete it
         return jsonify({'error': 'cannot merge a contact with itself'}), 400
+    fields = MERGEABLE_FIELDS if data.get('fields') is None else data['fields']
+    if not isinstance(fields, list):
+        return jsonify({'error': 'fields must be a list of field names'}), 400
 
-    contacts = load_contacts(current_user_id())
-    primary = next((c for c in contacts if c['id'] == data['primary_id']), None)
-    secondary = next((c for c in contacts if c['id'] == data['secondary_id']), None)
-
-    if not primary or not secondary:
-        return jsonify({'error': 'one or both contacts not found'}), 404
-
-    # Field-level merge. By default secondary's non-empty values win for specified fields.
-    # keep_existing: primary's values win and secondary only fills blanks (notes are appended).
-    keep_existing = bool(data.get('keep_existing'))
-    merge_fields = [f for f in data.get('fields', MERGEABLE_FIELDS) if f in MERGEABLE_FIELDS]
-    for field in merge_fields:
-        if field == 'tags':
-            # Merge tags from both, deduplicate
-            combined = list(dict.fromkeys(primary.get('tags', []) + secondary.get('tags', [])))
-            primary['tags'] = combined
-        elif field == 'social':
-            primary_social = primary.get('social', {}) or {}
-            secondary_social = secondary.get('social', {}) or {}
-            primary['social'] = {**secondary_social, **primary_social} if keep_existing else {**primary_social, **secondary_social}
-        elif field == 'linked_contacts':
-            combined = list(dict.fromkeys(primary.get('linked_contacts', []) + secondary.get('linked_contacts', [])))
-            # Remove references to the secondary contact itself
-            primary['linked_contacts'] = [cid for cid in combined if cid != secondary['id']]
-        else:
-            val = secondary.get(field)
-            if keep_existing:
-                if field == 'notes' and primary.get('notes') and val and val != primary['notes']:
-                    primary['notes'] = f"{primary['notes']}\n\n{val}"
-                elif val and not primary.get(field):
-                    primary[field] = val
-            elif val:
-                primary[field] = val
-
-    primary['updatedAt'] = datetime.now().isoformat()
-
-    # Remove secondary from contacts list
-    contacts = [c for c in contacts if c['id'] != secondary['id']]
-
-    # Also update any linked_contacts that reference the secondary
-    for c in contacts:
-        if secondary['id'] in c.get('linked_contacts', []):
-            c['linked_contacts'] = [primary['id'] if l == secondary['id'] else l for l in c['linked_contacts']]
-
-    # Move the secondary's reminders and activity to the primary before it is removed
+    uid = current_user_id()
+    # One transaction over only the rows involved: a failure leaves everything as it was, and
+    # contacts added or edited elsewhere during the merge are not touched.
     conn = get_db_conn()
     try:
-        with conn.cursor() as cur:
+        with conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) as cur:
+            cur.execute(
+                "SELECT * FROM contacts WHERE user_id = %s AND id = ANY(%s) ORDER BY id FOR UPDATE",
+                (uid, [primary_id, secondary_id]))
+            found = {r['id']: _row_to_dict(r) for r in cur.fetchall()}
+            if len(found) < 2:
+                return jsonify({'error': 'one or both contacts not found'}), 404
+            values = _merged_values(found[primary_id], found[secondary_id], fields, bool(data.get('keep_existing')))
+            row = _update_contact(cur, primary_id, uid, values)
+
+            # Move the secondary's reminders and activity to the primary before it is removed
             for table in ('reminders', 'activities'):
-                cur.execute(f"UPDATE {table} SET contact_id = %s WHERE contact_id = %s", (primary['id'], secondary['id']))
+                cur.execute(f"UPDATE {table} SET contact_id = %s WHERE contact_id = %s", (primary_id, secondary_id))
+            cur.execute("DELETE FROM contacts WHERE id = %s AND user_id = %s", (secondary_id, uid))
+            # Contacts linked to the secondary now link to the primary, once
+            cur.execute(
+                """
+                UPDATE contacts
+                SET linked_contacts = (linked_contacts - %s) ||
+                    CASE WHEN linked_contacts ? %s THEN '[]'::jsonb ELSE %s::jsonb END
+                WHERE user_id = %s AND jsonb_typeof(linked_contacts) = 'array' AND linked_contacts ? %s
+                """,
+                (secondary_id, primary_id, json.dumps([primary_id]), uid, secondary_id))
         conn.commit()
     finally:
         conn.close()
+    return jsonify({'status': 'ok', 'contact': _row_to_dict(row)})
 
-    # Persist to DB
-    save_contacts(contacts, current_user_id())
-    return jsonify({'status': 'ok', 'contact': primary})
+def _merged_values(primary, secondary, fields, keep_existing):
+    """The primary's new field values after taking `fields` from the secondary."""
+    # By default secondary's non-empty values win for specified fields.
+    # keep_existing: primary's values win and secondary only fills blanks (notes are appended).
+    values = {}
+    links = primary['linked_contacts']
+    for field in [f for f in MERGEABLE_FIELDS if f in fields]:
+        if field == 'tags':
+            # Merge tags from both, deduplicate
+            values['tags'] = list(dict.fromkeys(primary['tags'] + secondary['tags']))
+        elif field == 'social':
+            first, last = (secondary, primary) if keep_existing else (primary, secondary)
+            values['social'] = {**first['social'], **last['social']}
+        elif field == 'linked_contacts':
+            links = list(dict.fromkeys(links + secondary['linked_contacts']))
+        else:
+            old, new = primary.get(field), secondary.get(field)
+            if keep_existing and old:
+                if field == 'notes' and new and new != old:
+                    values['notes'] = f'{old}\n\n{new}'
+            elif new:
+                values[field] = new
+    # The survivor must link neither to the removed contact nor to itself
+    values['linked_contacts'] = [cid for cid in links if cid not in (primary['id'], secondary['id'])]
+    return values
 
 
 # ── Reminders and activity log (per contact) ───────────────────────────
@@ -1506,7 +1541,7 @@ def api_get_reminders(contact_id):
 @login_required
 def api_add_reminder(contact_id):
     data = request.get_json(silent=True)
-    if not isinstance(data, dict) or not _text(data, 'title') or not _text(data, 'due_date'):
+    if not isinstance(data, dict) or not _text(data, 'title', 255) or not _date_text(data, 'due_date'):
         return jsonify({'error': 'title and due_date are required'}), 400
     # The WHERE clause only matches a contact the signed-in user owns, so others return no row
     rows = _db_rows(
@@ -1557,14 +1592,14 @@ def api_get_activities(contact_id):
 @login_required
 def api_add_activity(contact_id):
     data = request.get_json(silent=True)
-    if not isinstance(data, dict) or not _text(data, 'type') or not _text(data, 'subject'):
+    if not isinstance(data, dict) or not _text(data, 'type', 50) or not _text(data, 'subject', 255):
         return jsonify({'error': 'type and subject are required'}), 400
     rows = _db_rows(
         "INSERT INTO activities (id, contact_id, type, subject, notes, timestamp, created_at) "
         "SELECT %s, id, %s, %s, %s, %s, %s FROM contacts WHERE id = %s AND user_id = %s "
         "RETURNING id, contact_id, type, subject, notes, timestamp, created_at",
         (_new_id(), _text(data, 'type'), _text(data, 'subject'), _text(data, 'notes'),
-         _text(data, 'timestamp') or datetime.now().isoformat(), datetime.now(), contact_id, current_user_id()))
+         _date_text(data, 'timestamp') or datetime.now().isoformat(), datetime.now(), contact_id, current_user_id()))
     if not rows:
         return jsonify({'error': 'contact not found'}), 404
     return jsonify(rows[0]), 201
