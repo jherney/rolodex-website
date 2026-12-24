@@ -86,21 +86,37 @@
     return {
       name: [c.first, c.last].filter(Boolean).join(' ') || c.company,
       company: c.company, title: c.title, phone: c.phone, email: c.email,
-      address: c.address, notes: c.notes, starred: c.starred,
+      address: c.address, notes: c.notes, starred: c.starred, tags: c.tags,
     };
+  }
+
+  // Apply one edit's tag changes (before -> after) to the tags the server holds now.
+  function applyTagEdit(current, before, after) {
+    const kept = current.filter((t) => after.includes(t) || !before.includes(t));
+    return [...new Set([...kept, ...after.filter((t) => !before.includes(t))])];
   }
 
   const store = {
     mode: 'local',
-    async put(list, isNew = false) {
+    async put(list, isNew = false, tagsBefore = []) {
       if (this.mode === 'signedout') return;
       if (this.mode === 'local') return saveLocal();
       for (const c of list) {
         const body = toServer(c);
         if (!isNew) {
           // Existing card: update it. A 404 means the server doesn't have it yet, so create it below.
+          // Tags go second, as changes to what the server returns: another device or an import may
+          // have tagged this card since the page loaded, and sending our list would drop those tags.
           try {
-            await api('PUT', `${API}/${encodeURIComponent(c.id)}`, body);
+            const path = `${API}/${encodeURIComponent(c.id)}`;
+            const { tags, ...rest } = body;
+            const current = (await api('PUT', path, rest)).contact.tags;
+            const merged = applyTagEdit(current, tagsBefore, tags);
+            if (!sameTags(merged, current)) await api('PUT', path, { tags: merged });
+            if (!sameTags(merged, c.tags)) {
+              c.tags = merged;
+              rebuild(currentId());
+            }
             continue;
           } catch (err) {
             if (err.status !== 404) throw err;
@@ -143,6 +159,7 @@
   // Signed-out visitors see no cards. The sign-in dialog is the only thing they can use.
   function showSignIn(message) {
     store.mode = 'signedout';
+    if (dialog.open) dialog.close(); // a session can end while a card's reminders are open
     contacts = [];
     loading = false;
     rebuild();
@@ -227,6 +244,8 @@
     const out = { id: okId ? c.id : uid(), starred: !!c.starred };
     for (const f of FIELDS) out[f] = typeof c[f] === 'string' ? c[f].trim() : '';
     if (!out.first && !out.last && !out.company) return null;
+    const tags = Array.isArray(c.tags) ? c.tags.filter((t) => typeof t === 'string') : [];
+    out.tags = [...new Set(tags.map((t) => t.trim()).filter(Boolean))];
     return out;
   }
 
@@ -245,10 +264,58 @@
   let animating = false;
   let lastTick = 0;
 
+  // Tags match in any case, like the API's ?tag= filter; the filter holds the lowercased tag.
+  const tagKey = (t) => t.toLowerCase();
+  const sameTags = (a, b) => a.length === b.length && a.every((t, i) => t === b[i]);
+  const tagFilterEl = $('#tag-filter');
+  let tagFilter = '';
+
+  const matchesTag = (c) => !tagFilter || c.tags.some((t) => tagKey(t) === tagFilter);
+  function matchesSearch(c) {
+    const q = searchEl.value.trim().toLowerCase();
+    return !q || [...FIELDS.map((f) => c[f]), ...c.tags].some((v) => v.toLowerCase().includes(q));
+  }
+
+  // Counted from the loaded cards rather than GET /api/v1/tags, so it also works without a
+  // server and never trails a save that is still on its way.
+  function tagCounts() {
+    const counts = new Map();
+    for (const c of contacts) {
+      const seen = new Map(c.tags.map((t) => [tagKey(t), t]));
+      for (const [key, name] of seen) {
+        const entry = counts.get(key);
+        if (entry) entry.count += 1; else counts.set(key, { key, name, count: 1 });
+      }
+    }
+    return [...counts.values()].sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
+  }
+
+  function renderTagFilter() {
+    const tags = tagCounts();
+    if (!tags.some((t) => t.key === tagFilter)) tagFilter = ''; // its last card is gone
+    const option = (value, text) => {
+      const o = el('option', '', text);
+      o.value = value;
+      return o;
+    };
+    tagFilterEl.replaceChildren(option('', 'All tags'), ...tags.map((t) => option(t.key, `${t.name} (${t.count})`)));
+    tagFilterEl.value = tagFilter;
+    tagFilterEl.classList.toggle('active', !!tagFilter);
+    $('#tag-filter-field').hidden = !tags.length;
+  }
+
+  tagFilterEl.addEventListener('change', () => {
+    const keep = currentId();
+    tagFilter = tagFilterEl.value;
+    target = 0;
+    rebuild(keep);
+  });
+
   function rebuild(keepId) {
     const q = searchEl.value.trim().toLowerCase();
+    renderTagFilter();
     view = contacts
-      .filter((c) => !q || FIELDS.some((f) => c[f].toLowerCase().includes(q)))
+      .filter((c) => matchesTag(c) && matchesSearch(c))
       .sort((a, b) => sortKey(a).localeCompare(sortKey(b)));
 
     drum.textContent = '';
@@ -343,6 +410,13 @@
       li.classList.add('note');
       ul.appendChild(li);
     }
+    if (c.tags.length) {
+      const tags = el('span');
+      for (const t of c.tags) tags.append(el('span', 'tag', t), ' ');
+      const li = line('TAGS', tags);
+      li.title = c.tags.join(', ');
+      ul.appendChild(li);
+    }
     face.appendChild(ul);
 
     card.appendChild(face);
@@ -363,7 +437,7 @@
     const face = el('div', 'index-card');
     face.appendChild(el('div', 'card-name', loading ? 'Opening your rolodex…' : q ? 'No match.' : 'No cards yet.'));
     const ul = el('ul', 'card-lines');
-    if (!loading) ul.appendChild(line('', q ? `Nothing filed under “${q}”.` : 'Click “+ New Card” to file one.'));
+    if (!loading) ul.appendChild(line('', q ? `Nothing filed under “${q}”${tagFilter ? ' with this tag' : ''}.` : 'Click “+ New Card” to file one.'));
     face.appendChild(ul);
     card.appendChild(face);
     card.appendChild(el('div', 'back'));
@@ -590,7 +664,7 @@
 
   document.addEventListener('keydown', (e) => {
     if (document.querySelector('dialog[open]')) return;
-    const typing = e.target.matches('input, textarea');
+    const typing = e.target.matches('input, textarea, select');
     if (e.key === 'Escape' && e.target === searchEl) { searchEl.value = ''; rebuild(currentId()); stage.focus(); return; }
     if (typing || e.metaKey || e.ctrlKey || e.altKey) return;
     switch (e.key) {
@@ -621,6 +695,43 @@
 
   // ---------- Editor ----------
   let editingId = null;
+  let editorTags = [];  // tags shown in the editor
+  let tagsBefore = [];  // the card's tags when the editor opened
+  const tagInput = $('#tag-input');
+
+  function renderEditorTags() {
+    $('#tag-list').replaceChildren(...editorTags.map((t, i) => {
+      const item = el('li', 'tag', t);
+      const removeBtn = el('button', '', '×');
+      removeBtn.type = 'button';
+      removeBtn.setAttribute('aria-label', `Remove tag ${t}`);
+      removeBtn.addEventListener('click', () => {
+        editorTags.splice(i, 1);
+        renderEditorTags();
+        ($('#tag-list').querySelectorAll('button')[i] || tagInput).focus();
+      });
+      item.append(removeBtn);
+      return item;
+    }));
+  }
+
+  // Commas separate tags, unless the text is a tag already in use (the API allows commas in one).
+  function addTypedTags() {
+    const text = tagInput.value.trim();
+    const inUse = contacts.some((c) => c.tags.includes(text));
+    for (const t of inUse ? [text] : text.split(',').map((s) => s.trim())) {
+      if (t && !editorTags.some((x) => tagKey(x) === tagKey(t))) editorTags.push(t);
+    }
+    tagInput.value = '';
+    renderEditorTags();
+  }
+
+  tagInput.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' || e.isComposing || !tagInput.value.trim()) return;
+    e.preventDefault(); // add the tag instead of filing the card
+    addTypedTags();
+  });
+  $('#btn-tag-add').addEventListener('click', () => { addTypedTags(); tagInput.focus(); });
 
   function openEditor(c) {
     editingId = c ? c.id : null;
@@ -628,14 +739,32 @@
     $('#btn-delete').hidden = !c;
     for (const f of FIELDS) form.elements[f].value = c ? c[f] : '';
     form.elements.starred.checked = !!(c && c.starred);
+    tagsBefore = c ? c.tags : [];
+    editorTags = [...tagsBefore];
+    tagInput.value = '';
+    renderEditorTags();
+    $('#tag-options').replaceChildren(...tagCounts().map((t) => {
+      const o = el('option');
+      o.value = t.name;
+      return o;
+    }));
     formError.textContent = '';
     disarmDelete();
+    openReminders(c);
     dialog.showModal();
+    dialog.scrollTop = 0;
     form.elements.first.focus();
   }
 
   form.addEventListener('submit', (e) => {
-    const data = { id: editingId || uid(), starred: form.elements.starred.checked };
+    if (!reminderForm.hidden && reminderForm.elements.reminder_title.value.trim()) {
+      e.preventDefault();
+      reminderError.textContent = 'Add this reminder or clear it before filing the card.';
+      reminderForm.elements.reminder_title.focus();
+      return;
+    }
+    addTypedTags();
+    const data = { id: editingId || uid(), starred: form.elements.starred.checked, tags: editorTags };
     for (const f of FIELDS) data[f] = form.elements[f].value;
     const c = normalize(data);
     if (!c) {
@@ -653,11 +782,10 @@
     e.preventDefault();
     const i = contacts.findIndex((x) => x.id === c.id);
     if (i >= 0) contacts[i] = c; else contacts.push(c);
-    persist(store.put([c], i < 0));
+    persist(store.put([c], i < 0, tagsBefore));
     dialog.close();
-    if (searchEl.value && !FIELDS.some((f) => c[f].toLowerCase().includes(searchEl.value.trim().toLowerCase()))) {
-      searchEl.value = '';
-    }
+    if (!matchesSearch(c)) searchEl.value = '';
+    if (!matchesTag(c)) tagFilter = '';
     rebuild(c.id);
     stage.focus();
   });
@@ -690,6 +818,114 @@
   });
 
   $('#btn-new').addEventListener('click', () => openEditor(null));
+
+  // ---------- Reminders (server only, saved cards only) ----------
+  // Each change is saved at once, apart from the card's own File It / Cancel. Messages stay in
+  // the dialog because the toast sits behind an open one.
+  const reminderForm = $('#reminder-form');
+  const reminderError = $('#reminder-error');
+  let reminderBusy = false;
+
+  function openReminders(c) {
+    reminderForm.reset();
+    reminderForm.hidden = !c || store.mode !== 'server';
+    reminderError.textContent = '';
+    reminderBusy = false;
+    $('#reminder-rows').textContent = '';
+    if (reminderForm.hidden) return;
+    $('#reminders-summary').textContent = 'Loading…';
+    void loadReminders(c.id);
+  }
+
+  async function loadReminders(id) {
+    let rows = null;
+    try { rows = (await api('GET', `${API}/${encodeURIComponent(id)}/reminders`)).reminders; } catch { /* reported below */ }
+    if (editingId !== id) return; // another card was opened meanwhile
+    if (rows) return renderReminders(rows);
+    $('#reminders-summary').textContent = '';
+    reminderError.textContent = 'Couldn’t load the reminders. Close the card and try again.';
+  }
+
+  // The API stores due dates as text. The editor writes YYYY-MM-DD, due through the end of that
+  // day; other clients may add a time, or text that isn't a date (shown as is, never overdue).
+  function readDue(text) {
+    const day = /^\d{4}-\d{2}-\d{2}$/.test(text);
+    const date = new Date(day ? `${text}T00:00` : text);
+    if (isNaN(date) || !/^\d{4}-\d{2}-\d{2}/.test(text)) return { label: text, overdue: false };
+    const label = date.toLocaleString(undefined, day ? { dateStyle: 'medium' } : { dateStyle: 'medium', timeStyle: 'short' });
+    return { label, overdue: date < (day ? new Date().setHours(0, 0, 0, 0) : Date.now()) };
+  }
+
+  function renderReminders(rows) {
+    const open = rows.filter((r) => !r.completed);
+    const overdue = open.filter((r) => readDue(r.due_date).overdue).length;
+    $('#reminders-summary').textContent = !rows.length ? 'None yet.'
+      : `${open.length} to do${overdue ? `, ${overdue} overdue` : ''}${rows.length > open.length ? `, ${rows.length - open.length} done` : ''}.`;
+    $('#reminder-rows').replaceChildren(...rows.map((r) => {
+      const due = readDue(r.due_date);
+      const late = !r.completed && due.overdue;
+      const item = el('li', `review-item reminder${late ? ' overdue' : ''}${r.completed ? ' done' : ''}`);
+      const main = el('div', 'review-main');
+      main.append(el('strong', '', r.title), el('div', 'review-note', `Due ${due.label}`));
+      if (r.description) main.append(el('div', 'review-note', r.description));
+      item.append(main);
+      if (late || r.completed) item.append(el('span', 'review-badge', late ? 'Overdue' : 'Done'));
+
+      const path = `/api/v1/reminders/${encodeURIComponent(r.id)}`;
+      const button = (cls, text, onClick) => {
+        const b = el('button', cls, text);
+        b.type = 'button';
+        b.setAttribute('aria-label', `${text}: ${r.title}`);
+        b.addEventListener('click', () => onClick(b));
+        return b;
+      };
+      const actions = el('div', 'reminder-actions');
+      if (!r.completed) actions.append(button('btn', 'Mark done', () => changeReminder('POST', `${path}/complete`)));
+      // Two clicks, like tearing up a card: there is no undo
+      actions.append(button('btn danger', 'Delete', (b) => {
+        if (b.classList.contains('armed')) return changeReminder('DELETE', path);
+        b.classList.add('armed');
+        b.textContent = 'Click again';
+        b.setAttribute('aria-label', `Click again to delete: ${r.title}`);
+      }));
+      item.append(actions);
+      return item;
+    }));
+  }
+
+  // Returns whether the change was saved to the card that is still open.
+  async function changeReminder(method, path, body) {
+    if (reminderBusy) return false;
+    const id = editingId;
+    reminderBusy = true;
+    reminderError.textContent = '';
+    let failed = null;
+    try { await api(method, path, body); } catch (err) { failed = err; }
+    if (editingId !== id) return false;
+    // After a 404 the list is out of date (deleted elsewhere), so reload that too
+    if (!failed || failed.status === 404) await loadReminders(id);
+    if (editingId !== id) return false;
+    reminderBusy = false;
+    if (failed) reminderError.textContent = 'That change didn’t save. Check your connection and try again.';
+    // The pressed button is gone from the list; keep keyboard focus in the reminders
+    if (!body && dialog.open && !reminderForm.contains(document.activeElement)) $('#reminders-title').focus();
+    return !failed;
+  }
+
+  reminderForm.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const { reminder_title: title, reminder_due: due } = reminderForm.elements;
+    if (!title.value.trim()) {
+      reminderError.textContent = 'What should the reminder say?';
+      title.focus();
+      return;
+    }
+    const saved = await changeReminder('POST', `${API}/${encodeURIComponent(editingId)}/reminders`,
+      { title: title.value.trim(), due_date: due.value });
+    if (!saved) return;
+    reminderForm.reset();
+    title.focus();
+  });
 
   // ---------- Import / export ----------
   let downloads = null;
